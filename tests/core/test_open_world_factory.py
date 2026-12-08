@@ -32,7 +32,7 @@ def test_open_world_selects_postgres_when_configured(monkeypatch):
 
     sentinel = object()
     monkeypatch.setattr(backends, "is_postgres_configured", lambda: True)
-    monkeypatch.setattr(backends, "open_postgres_world", lambda: sentinel)
+    monkeypatch.setattr(backends, "shared_postgres_world", lambda: sentinel)
 
     from maverick.world_model import open_world
 
@@ -123,7 +123,7 @@ def test_unreadable_config_after_postgres_refuses_local_fallback(tmp_path, monke
     config = home / "config.toml"
     monkeypatch.setenv("MAVERICK_HOME", str(home))
     monkeypatch.setenv("MAVERICK_CONFIG", str(config))
-    monkeypatch.setattr(backends, "open_postgres_world", lambda: "pg-world")
+    monkeypatch.setattr(backends, "shared_postgres_world", lambda: "pg-world")
     import maverick.world_model as wm
     from maverick import client
 

@@ -39,7 +39,7 @@ def test_pending_skips_already_applied():
     # sequence (v31), execution principal binding (v32), and the shared-HALT
     # compare-and-delete generation (v33), and the event-admission request
     # digest + sealed contract columns (v41).
-    expected = [10, 11, 13, 14, 15, 16, 17, 18, 19, *range(21, 62)]
+    expected = [10, 11, 13, 14, 15, 16, 17, 18, 19, *range(21, 63)]
     for already_applied in (1, *expected[:14]):
         assert [v for v, _ in pg.pending_migrations(already_applied)] == [
             version for version in expected if version > already_applied
@@ -84,7 +84,7 @@ def test_schema_version_is_latest_migration():
     # v49 retires the unused message-search index (reviewed in migration
     # governance); v50 adds the per-task question index; v51 records which
     # approval decisions can still be undone; v52 records tenant rebinding.
-    assert pg._PG_SCHEMA_VERSION == 61
+    assert pg._PG_SCHEMA_VERSION == 62
     assert max(v for v, _ in pg.MIGRATIONS) == pg._PG_SCHEMA_VERSION
     ladder = dict(pg.MIGRATIONS)
     # Only the derived search index is retired; authoritative data is untouched.
@@ -183,7 +183,7 @@ def test_goal_owner_migration_is_additive_and_backfills_legacy_rows():
         "ALTER TABLE goals ADD COLUMN IF NOT EXISTS owner "
         "TEXT NOT NULL DEFAULT '';",
     ]
-    assert [v for v, _ in pg.pending_migrations(27)] == list(range(28, 62))
+    assert [v for v, _ in pg.pending_migrations(27)] == list(range(28, 63))
 
 
 def test_erasure_receipt_migration_is_tenant_scoped_and_immutable():
@@ -192,7 +192,7 @@ def test_erasure_receipt_migration_is_tenant_scoped_and_immutable():
     assert "PRIMARY KEY (tenant_id, receipt_id)" in joined
     assert "erasure_receipts_no_update" in joined
     assert "erasure_receipts_no_early_delete" in joined
-    assert [v for v, _ in pg.pending_migrations(28)] == list(range(29, 62))
+    assert [v for v, _ in pg.pending_migrations(28)] == list(range(29, 63))
 
 
 def test_goal_execution_principal_migration_is_additive():
@@ -207,13 +207,13 @@ def test_halt_generation_migration_is_additive_and_precedes_attempt_claims():
         "ALTER TABLE halt ADD COLUMN IF NOT EXISTS generation "
         "TEXT NOT NULL DEFAULT '';",
     ]
-    assert [v for v, _ in pg.pending_migrations(32)] == list(range(33, 62))
+    assert [v for v, _ in pg.pending_migrations(32)] == list(range(33, 63))
 
 
 def test_event_admission_contract_migration_is_additive():
     statements = dict(pg.MIGRATIONS)[41]
     assert all("ADD COLUMN IF NOT EXISTS" in s or "CREATE INDEX IF NOT EXISTS" in s for s in statements)
-    assert [v for v, _ in pg.pending_migrations(40)] == list(range(41, 62))
+    assert [v for v, _ in pg.pending_migrations(40)] == list(range(41, 63))
 
 
 def test_provider_operation_attempt_migration_is_global_and_additive():

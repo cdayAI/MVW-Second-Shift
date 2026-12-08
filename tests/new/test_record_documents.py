@@ -31,7 +31,12 @@ def test_stateless_record_reads_skip_only_their_own_pool_reset(monkeypatch):
     assert connection.autocommit is False
     with transactions.read_statement():
         pass
-    assert cursor.execute.call_args.args == ("SELECT set_config('maverick.tenant', '', false)",)
+    assert cursor.execute.call_args.args == (
+        "SELECT set_config('maverick.tenant', '', false), "
+        "set_config('maverick.workspace', '', false), "
+        "set_config('maverick.local_store_scope', '', false), "
+        "set_config('maverick.local_store_lookup', '', false)",
+    )
 
 
 @pytest.fixture

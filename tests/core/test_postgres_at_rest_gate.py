@@ -17,7 +17,7 @@ def test_open_world_allows_postgres_with_encryption_at_rest(monkeypatch):
     sentinel = object()
     monkeypatch.setattr("maverick.world_model_backends.is_postgres_configured", lambda: True)
     monkeypatch.setattr("maverick.crypto_at_rest.at_rest_enabled", lambda: True)
-    monkeypatch.setattr("maverick.world_model_backends.open_postgres_world", lambda: sentinel)
+    monkeypatch.setattr("maverick.world_model_backends.shared_postgres_world", lambda: sentinel)
     assert wm.open_world() is sentinel
 
 
@@ -25,7 +25,7 @@ def test_open_world_allows_postgres_without_encryption(monkeypatch):
     sentinel = object()
     monkeypatch.setattr("maverick.world_model_backends.is_postgres_configured", lambda: True)
     monkeypatch.setattr("maverick.crypto_at_rest.at_rest_enabled", lambda: False)
-    monkeypatch.setattr("maverick.world_model_backends.open_postgres_world", lambda: sentinel)
+    monkeypatch.setattr("maverick.world_model_backends.shared_postgres_world", lambda: sentinel)
     assert wm.open_world() is sentinel
 
 

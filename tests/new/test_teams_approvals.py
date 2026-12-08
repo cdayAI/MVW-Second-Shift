@@ -1158,7 +1158,7 @@ def test_an_administrator_links_and_unlinks_accounts_and_issues_codes(env, web):
     listed = web.get("/api/v1/teams/links").json()["links"]
     assert listed[0]["teams_id"] == AAD["alice"] and listed[0]["kind"] == "object id"
     code = web.post("/api/v1/teams/link-codes", json={"principal": "bob"})
-    assert code.status_code == 200 and len(code.json()["code"]) == 8
+    assert code.status_code == 200 and len(code.json()["code"]) == 32
     assert code.headers["cache-control"] == "no-store"
     assert web.delete(f"/api/v1/teams/links/{AAD['alice']}").status_code == 200
     assert web.delete(f"/api/v1/teams/links/{AAD['alice']}").status_code == 404

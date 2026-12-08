@@ -192,7 +192,13 @@ def test_pool_shared_across_namespaces_but_not_credentials_or_options(fake_pool)
     assert pool.kwargs["kwargs"]["connect_timeout"] == 3
     assert pool.kwargs["max_waiting"] == 64 and pool.kwargs["min_size"] == 1
     assert "dsn-one" not in repr(pt._POOLS.keys())
-    assert pool.connection.statements[-1][0] == "SELECT set_config('maverick.tenant', '', false)"
+    expected_reset = (
+        "SELECT set_config('maverick.tenant', '', false), "
+        "set_config('maverick.workspace', '', false), "
+        "set_config('maverick.local_store_scope', '', false), "
+        "set_config('maverick.local_store_lookup', '', false)"
+    )
+    assert pool.connection.statements[-1][0] == expected_reset
 
 
 def test_pool_reset_clears_session_scope_without_opening_another_transaction(fake_pool):
@@ -202,7 +208,13 @@ def test_pool_reset_clears_session_scope_without_opening_another_transaction(fak
     pool = fake_pool.instances[0]
     assert pool.connection.commits == 1
     assert pool.connection.autocommit is False
-    assert pool.connection.statements == [("SELECT set_config('maverick.tenant', '', false)", None)]
+    expected_reset = (
+        "SELECT set_config('maverick.tenant', '', false), "
+        "set_config('maverick.workspace', '', false), "
+        "set_config('maverick.local_store_scope', '', false), "
+        "set_config('maverick.local_store_lookup', '', false)"
+    )
+    assert pool.connection.statements == [(expected_reset, None)]
 
 
 def test_pool_acquisition_timeout_does_not_start_or_retry_transaction(fake_pool):
