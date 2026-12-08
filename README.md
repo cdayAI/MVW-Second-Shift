@@ -85,16 +85,25 @@ python3.12 -m venv .venv
 ```
 
 ```bash
-.venv/bin/pip install -e '.[postgres,dev]'
+.venv/bin/pip install -e './runtime[office]' -e '.[postgres,dev]'
 ```
 
 ```bash
 MAVERICK_EXTERNAL_AGENTS=1 MAVERICK_CONTROL_PLANE=1 .venv/bin/python -m maverick_dashboard.app
 ```
 
-Then open http://127.0.0.1:8765/. Run one instance per data folder: records
-are hash-chained and assume a single writer, and a second instance refuses to
-start.
+Then open http://127.0.0.1:8765/. Run one app replica per data folder (up to 4
+coordinated dashboard worker processes inside that replica via
+`SECOND_SHIFT_DASHBOARD_WORKERS`): audit logs are hash-chained and assume a
+single coordinator per data folder.
+
+## Security & Operations
+
+- [Security Policy](SECURITY.md)
+- [Key & Secret Rotation Runbook](docs/runbooks/key-rotation.md)
+- [Backup & Disaster Recovery Runbook](docs/runbooks/disaster-recovery.md)
+- [Incident Response Runbook](docs/runbooks/incident-response.md)
+- [Data Retention & Privacy Runbook](docs/runbooks/data-retention-and-privacy.md)
 
 ## Test
 

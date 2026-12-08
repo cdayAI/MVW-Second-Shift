@@ -33,13 +33,36 @@ requests until it can read the database again.
 
 ## 1. Prepare the subscription and vault
 
-Use Azure public cloud, Azure CLI with Bicep, Docker with BuildKit, OpenSSL,
-Python 3, and a PostgreSQL 17+ client. Use a deployment identity that can create role
+Use Azure public cloud (or pass `--cloud` to `register_entra.py` for sovereign
+clouds), Azure CLI with Bicep, Docker with BuildKit, OpenSSL, Python 3, and a
+PostgreSQL 16+ client. Use a deployment identity that can create role
 assignments and retrieve deployment parameters from Key Vault
 (`Microsoft.KeyVault/vaults/deploy/action`). For the database bootstrap, have
 a workstation or jump host in or peered to the deployment virtual network.
-A peered network also needs private DNS resolution for the server. Reserve
-`10.70.0.0/16` or change the two subnet ranges in the template before deployment.
+A peered network also needs private DNS resolution for the server, Key Vault,
+Azure Files, and ACR. Reserve `10.70.0.0/16` or override `vnetAddressPrefix`,
+`appsSubnetPrefix`, `dbSubnetPrefix`, and `privateEndpointSubnetPrefix` in
+`infra.bicep`.
+
+By default, the Azure kit provisions:
+- **Key Vault Premium (HSM-backed RSA-HSM wrapping key)** with a 15-month
+  rotation policy, purge protection, and Private Endpoint access.
+- **PostgreSQL 16 Flexible Server** with `ZoneRedundant` HA, 35-day
+  geo-redundant backups, TLS 1.2+ enforcement, connection logging, and
+  Log Analytics diagnostics.
+- **Azure Files (`Standard_ZRS`)** with 30-day soft delete and Private Endpoint
+  access, **Premium ACR** with Private Endpoint access, **NSGs** on subnets,
+  and **90-day Log Analytics** retention.
+- **Single-revision Container App** with `/readyz` startup probe, 30s
+  graceful shutdown, and pure Entra OIDC sign-in (no static break-glass
+  `dashboard-token` mounted unless `enableBreakGlassToken=true` is explicitly
+  passed).
+
+See the operational runbooks under `docs/runbooks/` for
+[key rotation](runbooks/key-rotation.md),
+[disaster recovery](runbooks/disaster-recovery.md),
+[incident response](runbooks/incident-response.md), and
+[data retention and privacy](runbooks/data-retention-and-privacy.md).
 
 From the repository root in Bash, choose a lowercase app prefix (2–18 letters,
 digits and single hyphens, starting with a letter and ending in a letter or
@@ -58,9 +81,12 @@ vault='<unique vault name>'
 operator=$(az ad signed-in-user show --query id -o tsv)
 
 az group create -n "$rg" -l "$region"
+# During initial bootstrap from outside the VNet, pass allowPublicNetworkAccess=true,
+# then re-run vault.bicep with allowPublicNetworkAccess=false once infra.bicep
+# creates the Key Vault private endpoint.
 az deployment group create -g "$rg" -n second-shift-vault \
   --template-file deploy/azure/vault.bicep \
-  --parameters vaultName="$vault" operatorObjectId="$operator"
+  --parameters vaultName="$vault" operatorObjectId="$operator" allowPublicNetworkAccess=true
 ```
 
 Use Bash with tracing off. This helper writes a secret supplied on standard
@@ -115,7 +141,8 @@ printf '\n'
 printf '%s' "$value" | store_secret postgres-admin-password
 unset value
 
-for name in oidc-session-secret dashboard-token audit-signing-key; do
+# dashboard-token is optional; only create it if deploying with enableBreakGlassToken=true.
+for name in oidc-session-secret audit-signing-key; do
   random_secret "$name" || break
 done
 create_deployment_key
@@ -249,7 +276,11 @@ the app deployment parameters used for upgrades.
 ## 4. Build and deploy the app
 
 Push a Linux AMD64 image to the registry as a principal with `AcrPush`. Keep
-the release tag and use its digest in the app deployment.
+the release tag and use its digest in the app deployment. When
+`enablePrivateEndpoints=true` (the default), push from a jump host inside or
+peered to the VNet, or temporarily deploy `infra.bicep` with
+`allowAcrPublicAccess=true` during bootstrap and re-deploy with `false` once
+pushed.
 
 ```bash
 login_server=$(az acr show -n "$registry" --query loginServer -o tsv)
@@ -308,9 +339,11 @@ Secret values come from Key Vault references resolved by
 the service's user-assigned identity. The application receives the resolved
 values in its environment. The Key Vault RSA key wraps per-workspace data
 keys. The deployment encryption key handles data sealed at deployment scope.
-The Ed25519 audit key signs in-process. Protect the break-glass
-`dashboard-token` as an administrator credential. The current command-line
-entry point requires it to listen on all interfaces even when Entra is enabled.
+The Ed25519 audit key signs in-process. Keep break-glass
+`dashboard-token` disabled unless emergency local access is required
+(`enableBreakGlassToken=true`), and protect it as an administrator credential;
+when Entra OIDC is enabled, the dashboard server binds on all interfaces
+without requiring a static token.
 
 Check browser sign-in, role assignments, a database write, and an audited
 operation. Restart the deployed revision and check that the database and

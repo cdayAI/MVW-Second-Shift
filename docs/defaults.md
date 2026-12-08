@@ -19,13 +19,17 @@ Settings live in `config.toml` (see [Alerts](alerts.md) for where it is).
 ```toml
 [approval]
 separate_approver = "always"   # or "when_available", or "never"
+separate_approver_all_requests = false  # set true (locked true in deploy/azure/service.toml) to require a second person for every approval tier
 ```
 
 With roles coming from Microsoft Entra, Second Shift cannot always see who else
 could approve a request. So by default the person who asked for a high-risk or
-critical request cannot approve it, even if nobody else can. The request then
-waits and, if nobody else decides it, runs out and the action is refused.
-Rejecting your own request is always allowed.
+critical request cannot approve it, even if nobody else can. Setting
+`separate_approver_all_requests = true` extends this separation-of-duties rule
+to all approval tiers (the Azure production overlay in `deploy/azure/service.toml`
+locks both `separate_approver = "always"` and `separate_approver_all_requests = true`).
+The request then waits and, if nobody else decides it, runs out and the action is
+refused. Rejecting your own request is always allowed.
 
 - `always` (default): never the requester.
 - `when_available`: not the requester when someone else could decide it; a
@@ -33,9 +37,9 @@ Rejecting your own request is always allowed.
   that it did.
 - `never`: the requester may approve.
 
-`MAVERICK_SEPARATE_APPROVER` overrides the file. A value Second Shift does not
-know is treated as `always`. A bypass of failing agent tests always needs
-someone else, whatever this says.
+`SECOND_SHIFT_SEPARATE_APPROVER` (or `MAVERICK_SEPARATE_APPROVER`) overrides the
+file. A value Second Shift does not know is treated as `always`. A bypass of
+failing agent tests always needs someone else, whatever this says.
 
 ## Reminders before a waiting request runs out
 

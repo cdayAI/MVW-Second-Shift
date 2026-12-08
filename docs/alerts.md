@@ -38,29 +38,28 @@ mail password, can come from the environment instead.
 
 ```toml
 [alerts]
-enabled = true                    # or set MAVERICK_ALERTS=1
+enabled = true                    # or set SECOND_SHIFT_ALERTS=1
 backends = ["teams", "email"]     # where alerts go, in this order
-
-[notifications]
-teams_webhook = "https://..."     # or set TEAMS_NOTIFY_WEBHOOK_URL instead
 
 [notifications.email]
 host = "smtp.example.com"
 port = 587
-tls = "starttls"                  # starttls (default) | ssl | none
+tls = "starttls"                  # starttls (default) | ssl (tls="none" is for local loopback relays only)
 user = "alerts@example.com"
-password = "..."                  # or set MAVERICK_SMTP_PASSWORD instead
 from_address = "Second Shift <alerts@example.com>"
 to = "ops@example.com"            # or a list: ["ops@example.com", "security@example.com"]
 ```
+
+Set the secrets in environment variables rather than `config.toml`:
+- `TEAMS_NOTIFY_WEBHOOK_URL` — your Teams workflow HTTPS webhook URL.
+- `MAVERICK_SMTP_PASSWORD` (or `SECOND_SHIFT_SMTP_PASSWORD`) — your SMTP account password.
 
 - **Channels.** `backends` may name `teams`, `email` or both. Leave it out and
   alerts go to the single `[notifications] backend` (`teams`, `email` or
   `none`, which is the default). Write `backends = ["none"]` to send alerts
   nowhere.
-- **Teams address.** A saved `teams_webhook` wins over
-  `TEAMS_NOTIFY_WEBHOOK_URL`. Keeping it in the environment keeps the secret
-  out of the settings file. It must start with `https://`.
+- **Teams address.** Provide it via `TEAMS_NOTIFY_WEBHOOK_URL` so the secret
+  never lands in `config.toml`. It must start with `https://`.
 - **Email.** `to` is who receives alerts. `host` and `from_address` name the
   mail server and the sender. Without them, alerts use the mail account the
   product already sends invitations from (`EMAIL_USER` and

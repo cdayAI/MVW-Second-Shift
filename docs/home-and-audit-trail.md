@@ -11,7 +11,7 @@ newest first. Each line opens the place where it is dealt with.
 | Section | Who sees it | What it lists |
 | --- | --- | --- |
 | Waiting for your decision | people who can decide approvals | requests waiting for a decision, each opening only that request |
-| Agents behaving differently | everyone who can view | drift findings nobody has acknowledged, linking to the agent |
+| Agents behaving differently | everyone who can view | drift findings nobody has acknowledged, linking to the agent (model-register review items appear only for roles with Models access: administrators, auditors, governance leads and operators) |
 | Agents that are blocked, over budget or paused | everyone who can view | agents blocked for rule breaks, over their budget, or paused |
 | Found on your platforms | everyone who can view | platform checks that failed or need settings attention, agents added here that left their platform, and agents found on a platform that nobody added |
 | Access keys that are ending | administrators | agents whose access ended or ends within the warning window, 14 days by default |

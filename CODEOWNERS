@@ -1,0 +1,37 @@
+# Code Owners for Second Shift
+# Replace @Daybreak-AI-Labs/security and @Daybreak-AI-Labs/platform with your
+# organization's active GitHub teams when configuring branch protection.
+
+* @Daybreak-AI-Labs/platform
+
+# Security-critical authentication, RBAC, cryptography, audit, and egress paths
+/maverick/oidc.py @Daybreak-AI-Labs/security
+/maverick/_oidc_jwks.py @Daybreak-AI-Labs/security
+/maverick/proxy_auth.py @Daybreak-AI-Labs/security
+/maverick/crypto_at_rest.py @Daybreak-AI-Labs/security
+/maverick/kms_backends.py @Daybreak-AI-Labs/security
+/maverick/secret_provider.py @Daybreak-AI-Labs/security
+/maverick/external_identity.py @Daybreak-AI-Labs/security
+/maverick/killswitch.py @Daybreak-AI-Labs/security
+/maverick/audit/ @Daybreak-AI-Labs/security
+/maverick/safety/ @Daybreak-AI-Labs/security
+/maverick/tenant/ @Daybreak-AI-Labs/security
+/maverick/tools/_ssrf.py @Daybreak-AI-Labs/security
+/maverick_dashboard/auth.py @Daybreak-AI-Labs/security
+/maverick_dashboard/rbac.py @Daybreak-AI-Labs/security
+/maverick_dashboard/oidc_login.py @Daybreak-AI-Labs/security
+/maverick_dashboard/saml.py @Daybreak-AI-Labs/security
+/maverick_dashboard/external_gateway.py @Daybreak-AI-Labs/security
+/maverick_dashboard/teams_bot.py @Daybreak-AI-Labs/security
+/maverick_dashboard/copilot_studio_gate_api.py @Daybreak-AI-Labs/security
+
+# Infrastructure, CI/CD, and packaging
+/.github/ @Daybreak-AI-Labs/platform @Daybreak-AI-Labs/security
+/deploy/ @Daybreak-AI-Labs/platform @Daybreak-AI-Labs/security
+/teams-app/ @Daybreak-AI-Labs/platform
+/m365-copilot/ @Daybreak-AI-Labs/platform
+
+# Runtime and SDK kits
+/runtime/ @Daybreak-AI-Labs/platform
+/kits/ @Daybreak-AI-Labs/platform
+/recorder/ @Daybreak-AI-Labs/platform

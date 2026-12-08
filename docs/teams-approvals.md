@@ -57,23 +57,23 @@ Second Shift (or a mounted secret file of the same name). The settings hold the
 saved or returned by any page.
 
 ```
-TEAMS_BOT_SECRET=<the client secret value>
+SECOND_SHIFT_TEAMS_BOT_SECRET=<the client secret value>
 ```
 
 ## 3. Settings
 
-In `config.toml`:
+In `config.toml` (or in **Settings → Approvals in Teams** as an installation administrator):
 
 ```toml
 [teams]
-enabled = true                       # off by default
-app_id = "00000000-0000-0000-0000-000000000000"   # Microsoft App ID
-app_secret_env = "TEAMS_BOT_SECRET"  # the NAME of the variable that holds the secret
+enabled = true                                  # off by default
+app_id = "00000000-0000-0000-0000-000000000000" # Microsoft App ID
+app_secret_env = "SECOND_SHIFT_TEAMS_BOT_SECRET" # the NAME of the variable that holds the secret
 tenant_id = "11111111-1111-1111-1111-111111111111" # your Entra tenant id
-allowed_tenants = []                 # extra tenants to accept; tenant_id is always accepted
-allowed_users = []                   # optional: only these Entra object ids may press a button
-channel_id = ""                      # optional: also post each request to this Teams channel
-service_url = ""                     # optional: your Teams cloud's Bot Connector address
+allowed_tenants = []                            # extra tenants to accept; tenant_id is always accepted
+allowed_users = []                              # optional: only these Entra object ids may press a button
+channel_id = ""                                 # optional: also post each request to this Teams channel
+service_url = ""                                # optional: your Teams cloud's Bot Connector address
 ```
 
 - Teams is ready only when `enabled`, `app_id`, `tenant_id` and the secret are
@@ -100,7 +100,11 @@ service_url = ""                     # optional: your Teams cloud's Bot Connecto
 Build the app package, which holds a manifest and two icons and no secret:
 
 ```
-python teams-app/build_package.py --bot-app-id <Microsoft App ID> --hostname secondshift.contoso.com
+python teams-app/build_package.py \
+  --bot-app-id <Microsoft App ID> \
+  --hostname secondshift.contoso.com \
+  --privacy-url https://contoso.com/privacy \
+  --terms-url https://contoso.com/terms
 ```
 
 This writes `second-shift-teams.zip`. The files it is built from are in
