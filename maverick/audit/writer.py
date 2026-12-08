@@ -467,23 +467,18 @@ def _resolve_signing(explicit: bool | None) -> bool:
         return env_bool("MAVERICK_AUDIT_SIGN", False)
     try:
         from .._envparse import coerce_bool
-        from ..config import load_config
+        from ..config import config_source_errors, load_config
         from ..security_defaults import secure_by_default
 
-        # Secure-by-default: sign + hash-chain the audit log unless explicitly
-        # disabled. An explicit [audit] sign still wins when present.
-
-        # A malformed ``audit = "..."`` (not a table) must not switch signing
-        # off; it reads as "not set" and keeps the secure default. A string
-        # value parses as a boolean ("false" is False), anything unrecognised
-        # keeps the default too.
         audit = (load_config() or {}).get("audit")
+        if config_source_errors(include_tenant=False):
+            return True
         sign = audit.get("sign") if isinstance(audit, dict) else None
         default = secure_by_default()
         return default if sign is None else coerce_bool(sign, default)
-    # failure-policy: best_effort
+    # failure-policy: fail_closed
     except Exception:
-        return False
+        return True
 
 
 def _prepare_private_audit_file(path: Path) -> None:

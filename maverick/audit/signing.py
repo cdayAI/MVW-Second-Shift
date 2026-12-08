@@ -536,21 +536,20 @@ def require_offhost_signing() -> bool:
     try:
         from ..enterprise import enterprise_enabled
         return bool(enterprise_enabled())
-    # failure-policy: best_effort
+    # failure-policy: fail_closed
     except Exception:  # pragma: no cover
-        return False
+        return True
 
 
 def _kms_wrapped_keypair() -> tuple[bytes, bytes, str] | None:
     """Source the signing key from a KMS-wrapped blob, unwrapped into memory.
 
     ``MAVERICK_AUDIT_SIGNING_KEY_WRAPPED`` (hex/base64 of a KMS-wrapped 32-byte
-    Ed25519 private key) + a configured cloud KMS (``[encryption.kms]`` AWS / GCP
-    / Vault) keeps the stored private key wrapped and unwraps it into process
-    memory at startup -- never written to local disk. This is local signing,
-    not an isolated KMS signing operation; the process receives the private key.
-    Returns ``(priv, pub, key_id)`` or ``None`` (no config / crypto absent / any
-    error -> fall through to the next key source)."""
+    Ed25519 private key) + a configured cloud KMS (``[kms]`` AWS / GCP / Azure /
+    Vault) keeps the stored private key wrapped and unwraps it into process
+    memory at startup -- never written to local disk. If the env var is set but
+    malformed or fails to unwrap, fail closed rather than silently falling back
+    to a local disk key."""
     raw = os.environ.get(_KMS_WRAPPED_KEY_ENV)
     if not raw or not _have_crypto():
         return None
@@ -566,22 +565,23 @@ def _kms_wrapped_keypair() -> tuple[bytes, bytes, str] | None:
         except (binascii.Error, ValueError):
             wrapped = None
     if not wrapped:
-        log.warning("%s is set but is not valid hex/base64; ignoring", _KMS_WRAPPED_KEY_ENV)
-        return None
+        raise OffHostSigningRequiredError(
+            f"{_KMS_WRAPPED_KEY_ENV} is set but is not valid hex/base64; refusing to fall back to a local key"
+        )
     try:
         from ..config import load_config
         from ..kms_backends import build_cloud_kms
         provider = str(((load_config() or {}).get("kms") or {}).get("provider") or "").strip()
         kek = build_cloud_kms(provider)
         priv_bytes = kek.unwrap(wrapped, context=b"maverick-audit-signing")
-    # failure-policy: fail_soft_with_audit
     except Exception as e:
-        log.warning("audit signing KMS unwrap failed (%s); falling back", e)
-        return None
+        raise OffHostSigningRequiredError(
+            f"audit signing KMS unwrap failed ({type(e).__name__}); refusing to fall back to a local key"
+        ) from e
     if len(priv_bytes) != 32:
-        log.warning("KMS-unwrapped audit key is %d bytes, expected 32; ignoring",
-                    len(priv_bytes))
-        return None
+        raise OffHostSigningRequiredError(
+            f"KMS-unwrapped audit key is {len(priv_bytes)} bytes, expected 32; refusing to fall back to a local key"
+        )
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ed25519
     priv = ed25519.Ed25519PrivateKey.from_private_bytes(priv_bytes)

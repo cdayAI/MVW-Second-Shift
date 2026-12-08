@@ -40,12 +40,18 @@ from ..config_contracts import CHOICE_SETTINGS
 log = logging.getLogger(__name__)
 
 
-def _security_cfg() -> dict[str, Any]:
+_CONFIG_UNREADABLE = object()
+
+
+def _security_cfg() -> dict[str, Any] | object:
     try:
-        from ..config import load_config
-        sec = (load_config() or {}).get("security") or {}
-    except Exception:  # pragma: no cover -- config never blocks a request
-        return {}
+        from ..config import config_source_errors, load_config
+        cfg = load_config() or {}
+        if config_source_errors(include_tenant=True):
+            return _CONFIG_UNREADABLE
+        sec = cfg.get("security") or {}
+    except Exception:  # pragma: no cover -- unreadable config must fail closed
+        return _CONFIG_UNREADABLE
     return sec if isinstance(sec, dict) else {}
 
 
@@ -93,6 +99,8 @@ def required_approvals(risk: str | None = None) -> int:
         # An unreadable override must not drop a configured quorum to one.
         log.warning("ignoring MAVERICK_APPROVALS_REQUIRED=%r; it is not a positive integer", env)
     sec = _security_cfg()
+    if sec is _CONFIG_UNREADABLE or not isinstance(sec, dict):
+        return _INVALID_QUORUM
     base = _base_approvals(sec.get("approvals_required"), risk)
     by_risk = sec.get("approvals_required_by_risk")
     r = str(risk or "").strip().lower()

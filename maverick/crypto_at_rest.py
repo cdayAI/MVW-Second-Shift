@@ -275,7 +275,7 @@ def at_rest_enabled() -> bool:
         from .security_defaults import secure_by_default
         return secure_by_default()
     except Exception:
-        return False
+        return True
 
 
 def _deployment_compliance_encryption_floor(
@@ -637,13 +637,22 @@ def _read_keyring_key(path: Path) -> bytes:
 
 
 def _active_keyring_key() -> tuple[bytes, bytes] | None:
-    """``(key, keyid)`` of the newest keyring key, or None if the ring is empty
+    """``(key, keyid)`` of the active keyring key, or None if the ring is empty
     (then sealing uses the legacy single-key v1 path, unchanged)."""
+    ring = _keyring_dir()
+    active_ptr = ring / "active"
     try:
+        if active_ptr.exists():
+            file_lock.ensure_private_file(active_ptr)
+            stem = file_lock.atomic_read_text(active_ptr).strip()
+            if len(stem) == 2 * _KEYID_BYTES and all(c in "0123456789abcdef" for c in stem):
+                target = ring / f"{stem}.key"
+                if target.exists():
+                    return _read_keyring_key(target), bytes.fromhex(stem)
         # Only <16 hex>.key names are key ids: a stray ``backup.key`` or a short
         # stem would otherwise make every seal raise, or seal unopenable data.
         keys = sorted(
-            path for path in _keyring_dir().glob("*.key")
+            path for path in ring.glob("*.key")
             if len(path.stem) == 2 * _KEYID_BYTES
             # Lower-case only: lookup by key id opens ``<id.hex()>.key``.
             and all(c in "0123456789abcdef" for c in path.stem)
@@ -652,7 +661,7 @@ def _active_keyring_key() -> tuple[bytes, bytes] | None:
         return None
     if not keys:
         return None
-    latest = max(keys, key=lambda p: p.stat().st_mtime)
+    latest = max(keys, key=lambda p: (p.stat().st_mtime_ns, p.stem))
     return _read_keyring_key(latest), bytes.fromhex(latest.stem)
 
 

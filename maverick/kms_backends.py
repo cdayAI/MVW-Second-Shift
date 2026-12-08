@@ -216,7 +216,7 @@ class VaultTransitKMS:
             except ImportError as e:
                 raise EncryptionUnavailable(
                     "Vault KMS backend needs hvac (pip install hvac)") from e
-            self._client = hvac.Client(url=self.address, token=self.token)
+            self._client = hvac.Client(url=self.address, token=self.token, timeout=10)
         return self._client
 
     def _context_is_bound(self) -> bool:
@@ -243,8 +243,7 @@ class VaultTransitKMS:
             except Exception as e:
                 if not _vault_invalid_request(e):
                     raise  # sealed, busy, failing or unreachable: no answer either way
-                # The other context was refused. An answer reached through an
-                # error is not kept: the next call asks Vault again.
+                self._context_bound = True
                 return True
             self._context_bound = False
         return self._context_bound
@@ -292,6 +291,14 @@ _AZURE_AAD = b"maverick-kms-azure-v1\n"
 _AZURE_WRAP_ALG = "RSA-OAEP-256"
 _AZURE_KEY_PATH = re.compile(r"/keys/([A-Za-z0-9-]{1,127})(?:/([A-Za-z0-9]{32}))?")
 _AZURE_HOST = re.compile(r"[a-z0-9.-]{1,253}")
+_AZURE_HOST_SUFFIXES = (
+    ".vault.azure.net",
+    ".managedhsm.azure.net",
+    ".vault.usgovcloudapi.net",
+    ".managedhsm.usgovcloudapi.net",
+    ".vault.azure.cn",
+    ".managedhsm.azure.cn",
+)
 _AZURE_VERIFY_PERMISSION = "keys/verify (or keys/get, for local checks)"
 _GCM_NONCE_BYTES = 12
 _GCM_TAG_BYTES = 16
@@ -343,6 +350,7 @@ def _azure_key_parts(key_id: str) -> tuple[str, str, str] | None:
     host = (parts.hostname or "").lower()
     match = _AZURE_KEY_PATH.fullmatch(parts.path)
     if (parts.scheme != "https" or match is None or not _AZURE_HOST.fullmatch(host)
+            or not any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _AZURE_HOST_SUFFIXES)
             or ":" in parts.netloc or "@" in parts.netloc
             or parts.query or parts.fragment):
         return None

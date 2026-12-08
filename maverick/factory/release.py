@@ -164,11 +164,13 @@ def _enroll(record: dict[str, Any], version: dict[str, Any], approvers: list[str
     risks = defs.skill_risks(raw)
     previous = released_tools(record)
     removed = sorted(previous - set(risks))
+    max_cost = raw["limits"].get("max_cost_dollars")
     try:
         summary = external_agents.enroll(
             record["agent_id"], PLATFORM, description=str(raw.get("description") or raw["name"])[:500],
             owner=str(record["created_by"]), allow_tools=[f"{n}:{r}" for n, r in sorted(risks.items())], deny_tools=removed or None,
             max_risk=defs.highest_risk(risks), max_wall_seconds=float(raw["limits"]["max_seconds"]),
+            max_dollars=float(max_cost) if max_cost is not None else None,
             enrolled_by=", ".join(approvers), external_ref=external_ref)
     except external_agents.ExternalAgentsError as exc:
         raise FactoryError(f"The agent was approved but could not be enrolled: {exc}", 409) from exc

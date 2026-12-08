@@ -25,6 +25,12 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary,pool]>=3.3.5,<4"]
+azure = ["azure-identity>=1.24,<2", "azure-keyvault-keys>=4.11,<5"]
+observability = [
+    "opentelemetry-api>=1.25,<2",
+    "opentelemetry-sdk>=1.25,<2",
+    "opentelemetry-exporter-otlp>=1.25,<2",
+]
 # The agent factory uses the Second Shift runtime as a library. Install the runtime first when working from a checkout
 # (pip install -e './runtime[office]'); the extra is then already satisfied. Without it the factory pages say it is not installed.
 factory = ["second-shift-runtime[office]>=0.1"]

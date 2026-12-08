@@ -9,9 +9,16 @@ Currently:
 
 Future: ``redis``, ``duckdb``.
 """
-from .postgres import is_postgres_configured, open_postgres_world
+from .postgres import (
+    close_shared_postgres_worlds,
+    is_postgres_configured,
+    open_postgres_world,
+    shared_postgres_world,
+)
 
 __all__ = [
     "open_postgres_world",
+    "shared_postgres_world",
+    "close_shared_postgres_worlds",
     "is_postgres_configured",
 ]

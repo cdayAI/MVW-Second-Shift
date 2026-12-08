@@ -84,6 +84,16 @@ def assemble(parts: dict[str, Any], *, agent_id: str, version: int, settings: Fa
 
 def validate(raw: Any):
     """The runtime's checked definition, or a FactoryError with the runtime's plain reason."""
+    if isinstance(raw, dict) and isinstance(raw.get("skills"), list):
+        for entry in raw["skills"]:
+            if isinstance(entry, dict) and isinstance(entry.get("settings"), dict):
+                for key in entry["settings"]:
+                    if isinstance(key, str) and (key == "api_key_env" or key.endswith("_env")):
+                        raise FactoryError(
+                            "Skill credential variable names are controlled by deployment settings "
+                            "and cannot be chosen in an agent draft.",
+                            422,
+                        )
     definition, _loop, _models, _skills = runtime()
     try:
         return definition.parse_definition(raw)

@@ -15,10 +15,15 @@ class PostgresRecordLookup:
         self.backend, self.spec = backend, spec
         self.namespace = "lookup-" + lookup_digest(backend.namespace + "\0" + spec.name)[:32]
 
+    def _lock_key(self, tenant):
+        return int.from_bytes(hashlib.sha256((tenant + self.namespace).encode()).digest()[:8], "big", signed=True)
+
     def prepare(self, cursor, tenant):
         # Tenant is part of the lock identity: unrelated tenants need not wait.
-        key = int.from_bytes(hashlib.sha256((tenant + self.namespace).encode()).digest()[:8], "big", signed=True)
-        cursor.execute("SELECT pg_advisory_xact_lock(%s)", (key,))
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", (self._lock_key(tenant),))
+
+    def prepare_shared(self, cursor, tenant):
+        cursor.execute("SELECT pg_advisory_xact_lock_shared(%s)", (self._lock_key(tenant),))
 
     def _read(self, cursor, tenant, namespace, record_id):
         from .governed_records import _row_record
@@ -121,8 +126,11 @@ class PostgresRecordLookup:
 
     def lookup(self, cursor, tenant, digest):
         from .governed_records import _row_record
-        if not self.advance(cursor, tenant, limit=10)["ready"]:
-            return RecordLookupUnavailable("record lookup is rebuilding; retry shortly")
+        self.prepare_shared(cursor, tenant)
+        state = self._read(cursor, tenant, self.namespace, "IDX-state")
+        if state is None or state.get("phase") != "ready":
+            if not self.advance(cursor, tenant, limit=10)["ready"]:
+                return RecordLookupUnavailable("record lookup is rebuilding; retry shortly")
         cursor.execute("SELECT record_id,revision,record_json,created_at,updated_at FROM governed_records "
                        "WHERE tenant_id=%s AND namespace=%s ORDER BY record_id LIMIT 2",
                        (tenant, self.namespace + "-" + digest))

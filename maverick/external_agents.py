@@ -1775,6 +1775,12 @@ def _require_live_start_authority(agent_id: str, halt_world_factory, *, refresh:
             f"agent {agent_id!r} has a trust entry but no enrollment")
     if meta.get("contained"):
         raise ExternalAgentsError("denied: agent is contained pending review")
+    cap = decision.agent.max_dollars if decision.agent else None
+    if cap is not None and _period_spent(meta) > cap:
+        period = ("this month's" if meta.get("period") == "monthly" else "cumulative")
+        raise ExternalAgentsError(
+            f"denied: {period} reported spend exceeds the ${cap:,.2f} ceiling"
+        )
     return meta
 
 
@@ -2358,7 +2364,7 @@ def _organisation_approval_floor() -> str:
             return RISK_LEVELS[0]
         return v if v in RISK_LEVELS else "high"
     except Exception:
-        return "high"
+        return RISK_LEVELS[0]
 
 
 def _emergency_stop_on(world_factory=None, *, force_refresh: bool = False) -> bool:
@@ -2573,6 +2579,11 @@ def approval_status(
     )
     from .world_model import open_world
 
+    if _emergency_stop_on(world_factory):
+        raise ExternalAgentsError("denied: the emergency stop is on; nothing is allowed until an administrator lifts it")
+    meta = _load_sidecar().get(agent_id)
+    if meta is not None and meta.get("contained"):
+        raise ExternalAgentsError("denied: agent is contained pending review")
     approval = (world_factory or open_world)().get_approval(int(approval_id))
     requester = f"agent:{agent_id}"
     if (
@@ -2876,6 +2887,17 @@ def _revalidate_execution_admission(
 ) -> tuple[dict | None, str]:
     """Resolve all mutable admission inputs at the provider boundary."""
 
+    if _emergency_stop_on(force_refresh=True):
+        return (
+            _screen_verdict(
+                agent_id,
+                f"{connector}.{'read' if op == 'get' else 'write'}",
+                False,
+                "halted",
+                "the emergency stop is on; nothing is allowed until an administrator lifts it",
+            ),
+            "",
+        )
     deny, parsed = _screen_execute_request(agent_id, request, shield=shield)
     if deny is not None:
         return deny, ""
@@ -2997,6 +3019,11 @@ def execute(
     if not enabled():
         return _screen_verdict(agent_id, "execute", False, "disabled",
                                "external agents plane is disabled")
+    if _emergency_stop_on(force_refresh=True):
+        return _screen_verdict(
+            agent_id, "execute", False, "halted",
+            "the emergency stop is on; nothing is allowed until an administrator lifts it",
+        )
     deny, parsed = _screen_execute_request(agent_id, request, shield=shield)
     if deny is not None:
         return deny
@@ -3678,6 +3705,11 @@ def execute_commit(
     if not enabled():
         return _screen_verdict(agent_id, "execute", False, "disabled",
                                "external agents plane is disabled")
+    if _emergency_stop_on(force_refresh=True):
+        return _screen_verdict(
+            agent_id, "execute", False, "halted",
+            "the emergency stop is on; nothing is allowed until an administrator lifts it",
+        )
     connector = str(request.get("connector") or "").strip().lower()
     op = str(request.get("op") or "").strip().lower()
     path = str(request.get("path") or "").strip()
@@ -3941,6 +3973,41 @@ def _abort_receipt(record_tool_lineage, goal_id, tool, receipt, principal,
         log.warning("external_agents: ABORT receipt failed", exc_info=True)
 
 
+def _abort_halted_execution(
+    agent_id: str,
+    tool: str,
+    goal_id: int | None,
+    receipt: str,
+    principal: str,
+    digest: str,
+    record_tool_lineage,
+    enforcement,
+    *,
+    best_effort: bool = False,
+) -> dict:
+    halted_verdict = _screen_verdict(
+        agent_id,
+        tool,
+        False,
+        "halted",
+        "the emergency stop is on; nothing is allowed until an administrator lifts it",
+    )
+    if best_effort:
+        try:
+            _abort_receipt(record_tool_lineage, goal_id, tool, receipt, principal, digest, halted_verdict)
+        except Exception:  # pragma: no cover - best-effort abort receipt
+            log.warning("external_agents: ABORT receipt failed on halt", exc_info=True)
+    else:
+        _abort_receipt(record_tool_lineage, goal_id, tool, receipt, principal, digest, halted_verdict)
+    return enforcement.observed(halted_verdict, effect_started=False)
+
+
+def _call_connector(conn: Any, op: str, path: str, body: dict | None) -> Any:
+    if op == "get":
+        return conn.read({"path": path})
+    return conn.write({"op": op, "path": path, "body": body or {}})
+
+
 def _perform_execution(agent_id: str, connector: str, op: str, path: str,
                        body: dict | None, *, goal_id: int | None,
                        digest: str, tool: str, approved: bool,
@@ -4029,12 +4096,20 @@ def _perform_execution(agent_id: str, connector: str, op: str, path: str,
                 _abort_receipt(record_tool_lineage, goal_id, tool, receipt, principal,
                                digest, boundary_verdict)
                 return enforcement.observed(boundary_verdict, effect_started=False)
+            if _emergency_stop_on(force_refresh=True):
+                return _abort_halted_execution(
+                    agent_id, tool, goal_id, receipt, principal, digest,
+                    record_tool_lineage, enforcement,
+                )
             effect_started = True
-            if op == "get":
-                raw = conn.read({"path": path})
-            else:
-                raw = conn.write({"op": op, "path": path, "body": body or {}})
+            raw = _call_connector(conn, op, path, body)
     except Exception as e:
+        from . import killswitch
+        if isinstance(e, killswitch.Halted):
+            return _abort_halted_execution(
+                agent_id, tool, goal_id, receipt, principal, digest,
+                record_tool_lineage, enforcement, best_effort=True,
+            )
         if not effect_started:
             try:
                 record_tool_lineage(

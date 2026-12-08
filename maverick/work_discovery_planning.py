@@ -125,7 +125,7 @@ class OpportunityPlans:
                 "pilot": pilot_summary(value["samples"])}
 
     def list(self):
-        if not self.store.path.exists():
+        if not self.store.has_storage():
             return []
         self.store._purge_expired_events()
         with self.store._connect() as conn:
@@ -133,6 +133,10 @@ class OpportunityPlans:
 
     def save(self, candidate, *, review, assumptions, stage, expected_revision, retention_days):
         review = DraftReview(**review)
+        from .safety.secret_detector import scan as scan_secrets
+        for field_value in (review.goal, review.inputs, review.output, review.approval):
+            if field_value and scan_secrets(field_value):
+                raise ValueError("Remove passwords, access keys or tokens from the plan notes before saving.")
         assumptions = BenefitAssumptions(**assumptions)
         if stage not in {"shortlisted", "pilot", "parked"}:
             raise ValueError("Choose Shortlisted, In pilot or Parked.")
@@ -191,7 +195,7 @@ class OpportunityPlans:
     def delete(self, opportunity_id, *, expected_revision):
         if not _OPPORTUNITY.fullmatch(opportunity_id):
             raise ValueError("Choose a saved opportunity.")
-        if not self.store.path.exists():
+        if not self.store.has_storage():
             return False
         with self.store._deployment_control_barrier(), self.store._consent_barrier(), self.store._transaction() as conn:
             value = self._find(conn, opportunity_id)

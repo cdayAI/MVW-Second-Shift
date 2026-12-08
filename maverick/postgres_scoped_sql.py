@@ -97,16 +97,34 @@ class ScopedStore:
                 return
             with transactions.transaction() as cursor:
                 _lock(cursor, "schema")
+                cursor.execute("SET LOCAL lock_timeout = '5s'")
                 cursor.execute(f"CREATE TABLE IF NOT EXISTS {_MIGRATIONS} (name text PRIMARY KEY)")
                 cursor.execute(self.schema, prepare=False)
-                for table, rule in self.policies.items():
-                    cursor.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
-                    cursor.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
-                    cursor.execute(f"DROP POLICY IF EXISTS second_shift_scope ON {table}")
-                    cursor.execute(f"CREATE POLICY second_shift_scope ON {table} USING ({rule}) WITH CHECK ({rule})")
-                    if lookup := self.lookup_policies.get(table):
-                        cursor.execute(f"DROP POLICY IF EXISTS second_shift_lookup ON {table}")
-                        cursor.execute(f"CREATE POLICY second_shift_lookup ON {table} FOR SELECT USING ({lookup})")
+                if self.policies:
+                    cursor.execute(
+                        "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity "
+                        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = current_schema() AND c.relname = ANY(%s)",
+                        (list(self.policies.keys()),),
+                    )
+                    rls_state = {row[0]: (bool(row[1]), bool(row[2])) for row in cursor.fetchall()}
+                    cursor.execute(
+                        "SELECT tablename, policyname FROM pg_policies "
+                        "WHERE schemaname = current_schema() AND tablename = ANY(%s)",
+                        (list(self.policies.keys()),),
+                    )
+                    existing_policies = {(row[0], row[1]) for row in cursor.fetchall()}
+                    for table, rule in self.policies.items():
+                        enabled, forced = rls_state.get(table, (False, False))
+                        if not enabled:
+                            cursor.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+                        if not forced:
+                            cursor.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
+                        if (table, "second_shift_scope") not in existing_policies:
+                            cursor.execute(f"CREATE POLICY second_shift_scope ON {table} USING ({rule}) WITH CHECK ({rule})")
+                        if lookup := self.lookup_policies.get(table):
+                            if (table, "second_shift_lookup") not in existing_policies:
+                                cursor.execute(f"CREATE POLICY second_shift_lookup ON {table} FOR SELECT USING ({lookup})")
             self._created.add(dsn)
 
     @contextlib.contextmanager

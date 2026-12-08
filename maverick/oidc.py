@@ -413,6 +413,10 @@ def resolve_endpoints(config: OIDCConfig | None = None) -> dict[str, str]:
         token_endpoint = token_endpoint or discovered["token_endpoint"]
     if not authorization_endpoint or not token_endpoint:
         raise OIDCError("could not resolve OIDC authorization/token endpoints")
+    if not authorization_endpoint.lower().startswith("https://"):
+        raise OIDCError("OIDC authorization_endpoint must use https://")
+    if not token_endpoint.lower().startswith("https://"):
+        raise OIDCError("OIDC token_endpoint must use https://")
     return {
         "authorization_endpoint": authorization_endpoint,
         "token_endpoint": token_endpoint,
@@ -482,6 +486,8 @@ def _resolve_signing_key(
 
     if not config.jwks_uri:
         raise OIDCError("OIDC jwks_uri is not configured")
+    if not config.jwks_uri.lower().startswith("https://"):
+        raise OIDCError("OIDC jwks_uri must use https://")
     try:
         from ._oidc_jwks import resolve
 
@@ -548,6 +554,15 @@ def verify_oidc_token(
         raise OIDCError(f"token verification failed: {e}") from e
     except Exception as e:  # defensive: never leak a non-OIDCError to callers
         raise OIDCError(f"token verification failed: {e}") from e
+
+    # OIDC Core 1.0 §3.1.3.7: if an ID token contains multiple audiences, azp
+    # must be present and must match this relying party (client_id / audience).
+    aud_claim = claims.get("aud")
+    if isinstance(aud_claim, list) and len(aud_claim) > 1:
+        expected_azp = cfg.client_id or cfg.audience
+        azp = claims.get("azp")
+        if not isinstance(azp, str) or azp != expected_azp:
+            raise OIDCError("token verification failed: multi-audience token missing matching azp")
 
     try:
         sub = validate_subject(claims.get("sub"))

@@ -74,6 +74,8 @@ def propose(brief: dict[str, str], settings: FactorySettings) -> dict[str, Any]:
         reply = client.complete(system, [models.Message("user", _request_text(brief))], [], timeout=120.0)
     except models.ModelError as exc:
         raise FactoryError(str(exc), 502) from exc
+    finally:
+        client.close()
     usage = {"input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens, "cost": None}
     if settings.has_prices:
         usage["cost"] = round((reply.input_tokens * settings.input_price_per_million + reply.output_tokens * settings.output_price_per_million) / 1e6, 6)  # type: ignore[operator]

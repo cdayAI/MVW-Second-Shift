@@ -31,6 +31,7 @@ class FactorySettings:
     max_case_seconds: float
     max_test_run_seconds: float
     max_test_run_cost_dollars: float
+    search_api_key_env: str = ""
 
     def model_block(self) -> dict[str, Any]:
         block: dict[str, Any] = {
@@ -80,6 +81,7 @@ def load() -> FactorySettings:
     if in_price is None or out_price is None:  # both or neither, as the runtime requires
         in_price = out_price = None
     deployment = cfg.get("deployment")
+    search_key_env = cfg.get("search_api_key_env")
     return FactorySettings(
         provider=provider.strip() if isinstance(provider, str) else "",
         endpoint_env=_name(cfg.get("endpoint_env"), DEFAULT_ENDPOINT_ENV),
@@ -92,6 +94,7 @@ def load() -> FactorySettings:
         max_case_seconds=_number(cfg.get("max_case_seconds"), 120.0, 1, 3600),
         max_test_run_seconds=_number(cfg.get("max_test_run_seconds"), 900.0, 1, 86_400),
         max_test_run_cost_dollars=_number(cfg.get("max_test_run_cost_dollars"), 2.0, 0.0, 100_000),
+        search_api_key_env=search_key_env.strip() if isinstance(search_key_env, str) else "",
     )
 
 

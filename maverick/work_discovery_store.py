@@ -205,28 +205,49 @@ _TABLES = {
 }
 _PG_USAGE = """
 CREATE TABLE IF NOT EXISTS ekko_storage_usage (
-    tenant_key text PRIMARY KEY, bytes bigint NOT NULL
+    tenant_key text NOT NULL,
+    shard_id smallint NOT NULL DEFAULT 0,
+    bytes bigint NOT NULL,
+    PRIMARY KEY (tenant_key, shard_id)
 );
+ALTER TABLE ekko_storage_usage ADD COLUMN IF NOT EXISTS shard_id smallint NOT NULL DEFAULT 0;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'ekko_storage_usage'::regclass
+          AND contype = 'p'
+          AND array_length(conkey, 1) = 1
+    ) THEN
+        ALTER TABLE ekko_storage_usage DROP CONSTRAINT ekko_storage_usage_pkey;
+        ALTER TABLE ekko_storage_usage ADD PRIMARY KEY (tenant_key, shard_id);
+    END IF;
+END $$;
 CREATE OR REPLACE FUNCTION second_shift_ekko_storage_delta() RETURNS trigger
 LANGUAGE plpgsql AS $$
-DECLARE change bigint; scope text; used bigint;
+DECLARE change bigint; scope text; owner_ref text; shard smallint; used bigint;
 BEGIN
     change := 0;
     IF TG_OP != 'INSERT' THEN
         scope := OLD.tenant_key;
+        owner_ref := OLD.owner_key;
         change := change - pg_column_size(OLD) - 128;
     END IF;
     IF TG_OP != 'DELETE' THEN
         scope := NEW.tenant_key;
+        owner_ref := NEW.owner_key;
         change := change + pg_column_size(NEW) + 128;
     END IF;
     IF change != 0 THEN
-        INSERT INTO ekko_storage_usage (tenant_key, bytes) VALUES (scope, change)
-        ON CONFLICT (tenant_key) DO UPDATE SET bytes = ekko_storage_usage.bytes + excluded.bytes
-        RETURNING bytes INTO used;
-        IF change > 0 AND used > {maximum}
+        shard := (abs(hashtext(COALESCE(owner_ref, ''))::bigint) % 16)::smallint;
+        INSERT INTO ekko_storage_usage (tenant_key, shard_id, bytes) VALUES (scope, shard, change)
+        ON CONFLICT (tenant_key, shard_id) DO UPDATE SET bytes = ekko_storage_usage.bytes + excluded.bytes;
+        IF change > 0
             AND current_setting('maverick.ekko_legacy_import', true) IS DISTINCT FROM 'yes' THEN
-            RAISE EXCEPTION 'Ekko storage quota is exhausted' USING ERRCODE = '53100';
+            SELECT COALESCE(SUM(bytes), 0) INTO used FROM ekko_storage_usage WHERE tenant_key = scope;
+            IF used > {maximum} THEN
+                RAISE EXCEPTION 'Ekko storage quota is exhausted' USING ERRCODE = '53100';
+            END IF;
         END IF;
     END IF;
     RETURN NULL;
@@ -1113,7 +1134,10 @@ class WorkDiscoveryStore:
 
     def _assert_database_capacity(self, conn) -> None:
         if not isinstance(conn, sqlite3.Connection):
-            row = conn.execute("SELECT bytes FROM ekko_storage_usage WHERE tenant_key=?", (self._tenant_key,)).fetchone()
+            row = conn.execute(
+                "SELECT COALESCE(SUM(bytes), 0) FROM ekko_storage_usage WHERE tenant_key=?",
+                (self._tenant_key,),
+            ).fetchone()
             if row and row[0] > MAX_DATABASE_BYTES - _DATABASE_GROWTH_RESERVE:
                 raise WorkDiscoveryStoreError("Ekko storage quota is exhausted")
             return

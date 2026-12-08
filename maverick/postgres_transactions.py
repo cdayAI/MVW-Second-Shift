@@ -62,7 +62,12 @@ def _reset_connection(connection: Any) -> None:
     connection.autocommit = True
     try:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT set_config('maverick.tenant', '', false)")
+            cursor.execute(
+                "SELECT set_config('maverick.tenant', '', false), "
+                "set_config('maverick.workspace', '', false), "
+                "set_config('maverick.local_store_scope', '', false), "
+                "set_config('maverick.local_store_lookup', '', false)"
+            )
     finally:
         connection.autocommit = previous
 

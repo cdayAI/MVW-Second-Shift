@@ -22,6 +22,7 @@ messages, attachments, the cluster halt and the provider spend ledger).
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import logging
 import math
@@ -936,6 +937,18 @@ MIGRATIONS.append((59, [
 MIGRATIONS.append((60, [LIVE_START_INDEX]))
 # v61: bounded workspace-local work queue for durable expiry audit facts.
 MIGRATIONS.append((61, [LIVE_EXPIRY_PENDING_INDEX]))
+# v62: operational composite and partial indexes for hot sweeps and queries.
+MIGRATIONS.append((62, [
+    "CREATE INDEX IF NOT EXISTS idx_pg_messages_goal_id ON messages (goal_id);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_goals_active_heartbeat "
+    "ON goals (tenant_id, heartbeat_at, id) WHERE status = 'active' AND heartbeat_at IS NOT NULL;",
+    "CREATE INDEX IF NOT EXISTS idx_pg_episodes_tenant_started "
+    "ON episodes (tenant_id, started_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_approvals_tenant_requested "
+    "ON approvals (tenant_id, requested_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_pg_approval_outbox_status "
+    "ON approval_audit_outbox (tenant_id, approval_id, status);",
+]))
 #: Rows of an event or episode table filled per transaction when row-level
 #: security is turned on (``PostgresWorldModel._fill_stamped_tenants``).
 _STAMP_FILL_BATCH = 10_000
@@ -1445,6 +1458,8 @@ class PostgresWorldModel:
         # next call reconnects. Retain these options on reconnect.
         self._io_timeout_seconds = postgres_io_timeout_seconds()
         self._connect_kwargs = _connection_kwargs(self._dsn)
+        self._closed = False
+        self._process_shared = False
         if size > 0:
             try:
                 from psycopg_pool import ConnectionPool
@@ -1453,9 +1468,12 @@ class PostgresWorldModel:
                     "[world_model] pool_size set but psycopg_pool is not "
                     "installed. Run: python -m pip install -e './packages/maverick-core[postgres]'"
                 ) from e
+            from ..postgres_transactions import _reset_connection
             self._pool = ConnectionPool(
-                self._dsn, min_size=1, max_size=size, open=True,
+                self._dsn, min_size=1, max_size=size, max_waiting=64,
+                timeout=5, reconnect_timeout=5, open=True,
                 connection_class=BoundedConnection,
+                reset=_reset_connection,
                 kwargs={**self._connect_kwargs, "io_timeout_seconds": self._io_timeout_seconds},
             )
             self.conn = None
@@ -1617,6 +1635,7 @@ class PostgresWorldModel:
                             yield cur
                         finally:
                             self._tx_depth.value, self._tx_depth.conn = 0, None
+                    conn._second_shift_clean_read = True
                 finally:
                     cur.close()
             return
@@ -1645,7 +1664,7 @@ class PostgresWorldModel:
                 except Exception:  # pragma: no cover
                     pass
                 raise
-            except Exception:
+            except BaseException:
                 try:
                     self.conn.rollback()
                 except (psycopg.OperationalError, psycopg.InterfaceError):
@@ -1993,6 +2012,7 @@ class PostgresWorldModel:
     def _apply_pending_migrations(self) -> None:
         with self._tx() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_ADVISORY_LOCK,))
+            cur.execute("SET LOCAL lock_timeout = '5s'")
             # Re-read after waiting; an earlier replica may have upgraded it.
             if self._migration_version(cur) == _PG_SCHEMA_VERSION:
                 return
@@ -3744,14 +3764,57 @@ class PostgresWorldModel:
 
     # ----- close -----
 
-    def close(self) -> None:
+    def close(self, *, _force: bool = False, timeout: float | None = None) -> None:
+        if self._process_shared and not _force:
+            return
+        self._closed = True
         try:
             if self._pool is not None:
-                self._pool.close()
+                self._pool.close(timeout=5.0 if timeout is None else timeout)
             elif self.conn is not None:
                 self.conn.close()
         except Exception:  # pragma: no cover
             pass
+
+
+_SHARED_WORLDS_LOCK = threading.Lock()
+_SHARED_WORLDS: dict[tuple[str, bool, int, float], PostgresWorldModel] = {}
+
+
+def shared_postgres_world(dsn: str | None = None) -> PostgresWorldModel:
+    """Return a process-shared PostgresWorldModel keyed by (dsn, rls, pool_size, io_timeout).
+
+    Reused by ``open_world()`` so repeated callers (timers, gateway handlers,
+    killswitch, control plane) share one bounded pool instead of leaking a new
+    ``ConnectionPool`` and its background threads on every call.
+    """
+    from ..postgres_io import postgres_io_timeout_seconds
+
+    resolved = (dsn or os.environ.get("MAVERICK_PG_DSN") or _configured_dsn() or "").strip()
+    if not resolved:
+        raise RuntimeError(
+            "Postgres world model requires MAVERICK_PG_DSN or "
+            "[world_model] dsn in config.toml."
+        )
+    key = (resolved, _rls_enabled(), _pool_size(), postgres_io_timeout_seconds())
+    with _SHARED_WORLDS_LOCK:
+        existing = _SHARED_WORLDS.get(key)
+        if existing is not None and not getattr(existing, "_closed", False):
+            return existing
+        world = PostgresWorldModel(dsn=resolved)
+        world._process_shared = True
+        _SHARED_WORLDS[key] = world
+        return world
+
+
+def close_shared_postgres_worlds(timeout: float = 5.0) -> None:
+    """Close and evict every process-shared PostgresWorldModel."""
+    with _SHARED_WORLDS_LOCK:
+        worlds = list(_SHARED_WORLDS.values())
+        _SHARED_WORLDS.clear()
+    for world in worlds:
+        with suppress(Exception):
+            world.close(_force=True, timeout=timeout)
 
 
 def open_postgres_world(dsn: str | None = None) -> PostgresWorldModel:
@@ -3771,10 +3834,15 @@ def is_postgres_configured() -> bool:
         return False
 
 
+atexit.register(close_shared_postgres_worlds, timeout=1.0)
+
+
 __all__ = [
     "PostgresWorldModel",
     "PGGoal",
     "open_postgres_world",
+    "shared_postgres_world",
+    "close_shared_postgres_worlds",
     "is_postgres_configured",
     "SCHEMA",
 ]

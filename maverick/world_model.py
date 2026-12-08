@@ -3456,9 +3456,9 @@ def open_world(path: Path | None = None) -> Any:
 
         if practice.active():  # the practice world is a local file; never write practice live
             raise practice.PracticeUnavailable(practice.POSTGRES_REASON)
-        from .world_model_backends import open_postgres_world
+        from .world_model_backends import shared_postgres_world
 
-        world = open_postgres_world()
+        world = shared_postgres_world()
         _record_world_backend("postgres")
         return world
     if path is None or Path(path) in (DEFAULT_DB, data_dir("world.db")):
@@ -3542,12 +3542,12 @@ def world_for_tenant(tenant: str | None = None) -> WorldModel:
 
 
 def world_is_cached(world: object) -> bool:
-    """Return True when ``world`` was created for the per-tenant cache.
+    """Return True when ``world`` was created for the per-tenant cache or is a process-shared world.
 
     Ownership is durable across LRU eviction because in-flight callers can
     retain an evicted world after it disappears from ``_tenant_worlds``.
     """
-    return bool(getattr(world, "_maverick_cache_owned", False))
+    return bool(getattr(world, "_maverick_cache_owned", False) or getattr(world, "_process_shared", False))
 
 
 def close_world_if_owned(world: object) -> None:

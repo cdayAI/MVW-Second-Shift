@@ -105,10 +105,13 @@ class _Transitions:
 def _macos_foreground_app() -> str | None:
     import objc
     from AppKit import NSWorkspace
+    from Foundation import NSDate, NSRunLoop
 
-    # Dashboard workers are not AppKit's main thread; drain each sample's pool.
+    # Dashboard workers are not AppKit's main thread; service the run loop so
+    # frontmostApplication refreshes and drain each sample's autorelease pool.
     try:
         with objc.autorelease_pool():
+            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.01))
             app = NSWorkspace.sharedWorkspace().frontmostApplication()
             identifier = app.bundleIdentifier() if app is not None else None
             return MACOS_BUNDLE_APPS.get(str(identifier or "").casefold())

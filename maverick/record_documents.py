@@ -222,11 +222,13 @@ def _transaction(*, read_statement: bool = False) -> Iterator[Any]:
     store = _store(dsn)
     try:
         if dsn not in _SCHEMA_READY:
-            # Its own short transaction: the table is visible to everyone at
-            # once, and the setup lock is never held across a record's change.
-            with store.transaction() as cursor:
-                _ensure_table(cursor)
-            _SCHEMA_READY.add(dsn)
+            with _STORES_LOCK:
+                if dsn not in _SCHEMA_READY:
+                    # Its own short transaction: the table is visible to everyone at
+                    # once, and the setup lock is never held across a record's change.
+                    with store.transaction() as cursor:
+                        _ensure_table(cursor)
+                    _SCHEMA_READY.add(dsn)
         # Only the fixed SELECTs for named and indexed records use this path.
         lease = store.read_statement(stateless=True) if read_statement else store.transaction()
         with lease as cursor:

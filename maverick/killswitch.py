@@ -387,22 +387,17 @@ def _shared_halt_active(
     set ``fail_closed`` and receive ``Halted(source="shared-error")`` instead.
     """
     global _last_shared_check_ts, _last_shared_halt, _shared_world, _last_shared_strict_ok
-    now = time.monotonic()
-    elapsed = now - _last_shared_check_ts
-    if (_last_shared_check_ts > 0.0 and 0.0 <= elapsed < min_interval
-            and (_last_shared_strict_ok or not fail_closed)):
-        return _last_shared_halt
-    _last_shared_check_ts = now
-    _last_shared_strict_ok = False
+    use_global_cache = world_factory is None
+    if use_global_cache:
+        with _shared_world_lock:
+            now = time.monotonic()
+            elapsed = now - _last_shared_check_ts
+            if (_last_shared_check_ts > 0.0 and 0.0 <= elapsed < min_interval
+                    and (_last_shared_strict_ok or not fail_closed)):
+                return _last_shared_halt
     world = None
     try:
         if fail_closed:
-            # ``is_postgres_configured`` deliberately fails soft when config is
-            # unreadable. That is appropriate for ordinary availability-first
-            # callers, but privileged learning transitions must not interpret
-            # a malformed backend policy as "SQLite, so no shared HALT exists".
-            # Force all active sources to be read, then inspect the config
-            # health seam before deciding whether the cluster authority applies.
             from .config import config_source_errors, load_config
 
             load_config()
@@ -410,8 +405,11 @@ def _shared_halt_active(
                 raise RuntimeError("shared HALT backend configuration unreadable")
         from .world_model_backends import is_postgres_configured
         if not is_postgres_configured():
-            _last_shared_halt = None
-            _last_shared_strict_ok = fail_closed
+            if use_global_cache:
+                with _shared_world_lock:
+                    _last_shared_halt = None
+                    _last_shared_strict_ok = fail_closed
+                    _last_shared_check_ts = time.monotonic()
             return None
         if world_factory is not None:
             world = world_factory()
@@ -426,23 +424,29 @@ def _shared_halt_active(
             (state.get("reason") or "cluster halt", state.get("source") or "shared")
             if state else None
         )
-        _last_shared_halt = current
-        _last_shared_strict_ok = fail_closed
+        if use_global_cache:
+            with _shared_world_lock:
+                _last_shared_halt = current
+                _last_shared_strict_ok = fail_closed
+                _last_shared_check_ts = time.monotonic()
         return current
     except Exception as exc:  # reconnect next time; posture is caller-selected
         close = None
-        if world_factory is None:
+        if use_global_cache:
             with _shared_world_lock:
                 if world is not None and world is _shared_world:
                     close, _shared_world = _shared_world, None
-        if close is not None:
+        if close is not None and not getattr(close, "_process_shared", False):
             with suppress(Exception):
                 close.close()
         if fail_closed:
             raise Halted(
                 "cluster HALT authority unavailable", "shared-error",
             ) from exc
-    return _last_shared_halt
+        if use_global_cache:
+            with _shared_world_lock:
+                return _last_shared_halt
+        return None
 
 
 def check(*, force_refresh: bool = False, fail_closed: bool = False, world_factory=None) -> None:

@@ -80,6 +80,15 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     # maverick_dashboard.api_keys). Only the configured default prefix is
     # recognised here; a custom prefix must be added to this list too.
     ("second_shift_api_key", re.compile(r"\blwk_[A-Za-z0-9_-]{20,}\b")),
+    ("second_shift_agent_token", re.compile(
+        r"(?<![A-Za-z0-9_-])ss-(?:rest|mcp|a2a|grpc)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
+    )),
+    ("second_shift_device_key", re.compile(
+        r"(?<![A-Za-z0-9_-])ssdev1_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
+    )),
+    ("second_shift_flow_approval_token", re.compile(
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{16,}\.[0-9a-fA-F]{64}(?![0-9a-fA-F])"
+    )),
     # Slack tokens (xoxb-, xoxp-, xapp-)
     ("slack_token", re.compile(r"\bxox[bpaors]-[A-Za-z0-9-]{10,}\b")),
     # Authorization header (Bearer ... or Basic <base64 user:password>)

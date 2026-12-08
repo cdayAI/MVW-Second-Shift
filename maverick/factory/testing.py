@@ -28,6 +28,9 @@ log = logging.getLogger("maverick.factory.testing")
 
 MAX_ANSWER_CHARS = 4000
 MAX_STEPS_SHOWN = 50
+MAX_CONCURRENT_RUNS = 4
+_STALE_RUN_GRACE_SECONDS = 120.0
+_WORKER_ID = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
 _ACTIVE: dict[str, threading.Thread] = {}
 _LOCK = threading.Lock()
 #: Tests set this to run inline instead of in a background thread.
@@ -38,6 +41,23 @@ def is_active(run_id: str) -> bool:
     with _LOCK:
         thread = _ACTIVE.get(run_id)
     return bool(thread and thread.is_alive())
+
+
+def _active_run_count() -> int:
+    with _LOCK:
+        dead = [rid for rid, t in _ACTIVE.items() if not t.is_alive()]
+        for rid in dead:
+            _ACTIVE.pop(rid, None)
+        return len(_ACTIVE)
+
+
+def _check_killswitch() -> None:
+    from maverick import killswitch
+
+    try:
+        killswitch.check(fail_closed=True)
+    except Exception as exc:
+        raise FactoryError("Everything is stopped on Second Shift right now, so tests cannot run.", 503) from exc
 
 
 class StandInGovernance:
@@ -153,6 +173,12 @@ def refusal(record: dict[str, Any], version: dict[str, Any], settings: FactorySe
 
 def start(fac_id: str, number: int, who: str, settings: FactorySettings) -> dict[str, Any]:
     """Start a test run of one version. Returns the record with the run marked as running."""
+    _check_killswitch()
+    if _active_run_count() >= MAX_CONCURRENT_RUNS:
+        raise FactoryError(
+            "Too many test runs are running at once. Wait for one to finish, then try again.",
+            429,
+        )
     defs.runtime()
     factory_models.require_ready(settings)
     record = store.get(fac_id)
@@ -186,8 +212,10 @@ def start(fac_id: str, number: int, who: str, settings: FactorySettings) -> dict
         running = v.get("tests")
         if running and running.get("status") == "running" and is_active(running.get("run_id", "")):
             raise FactoryError("Tests are already running on this version.", 409)
+        now = store.now()
         v["tests"] = {"run_id": run_id, "status": "running", "config_digest": digest, "cases_digest": cdigest,
-                      "started_at": store.now(), "started_by": who, "finished_at": None, "estimated_cost": estimate,
+                      "started_at": now, "heartbeat_at": now, "worker_id": _WORKER_ID,
+                      "started_by": who, "finished_at": None, "estimated_cost": estimate,
                       "total_cost": 0.0, "results": [], "case_count": len(rec["cases"]), "note": ""}
         store.log(v, who, "Started a test run.")
 
@@ -227,8 +255,14 @@ def _run_case(definition: Any, raw: dict[str, Any], case: dict[str, Any], settin
     bounded = definition_mod.parse_definition(dict(raw, limits=limits))
     standin = StandInGovernance({n: b.risk for n, b in skills.resolve_skills(bounded.skills).items()})
     began = time.monotonic()
+    allowed_env: dict[str, str] = {}
+    if settings.search_api_key_env:
+        search_val = os.environ.get(settings.search_api_key_env, "")
+        if search_val:
+            allowed_env["BRAVE_SEARCH_API_KEY"] = search_val
+            allowed_env[settings.search_api_key_env] = search_val
     with tempfile.TemporaryDirectory(prefix="factory-test-") as out:
-        result = loop.run_agent(bounded, case["input"], Path(out), env=os.environ, model=client, governance=standin)
+        result = loop.run_agent(bounded, case["input"], Path(out), env=allowed_env, model=client, governance=standin)
         files = [f.public() for f in result.files]
     report = standin.report or {}
     outcome = Outcome(result.outcome == "success", result.answer, list(result.tools), files, result.cost_dollars)
@@ -263,6 +297,7 @@ def execute(fac_id: str, number: int, run_id: str, who: str, settings: FactorySe
         client = factory_models.build_client(definition.model)
         began, spent = time.monotonic(), 0.0
         for case in cases:
+            _check_killswitch()
             elapsed = time.monotonic() - began
             if elapsed >= settings.max_test_run_seconds:
                 result = _skipped(case, f"Not run: the whole test run reached its {settings.max_test_run_seconds:g} second limit.")
@@ -298,6 +333,7 @@ def _save_result(fac_id: str, number: int, run_id: str, who: str, result: dict[s
             return
         tests["results"].append(result)
         tests["total_cost"] = round(spent, 6)
+        tests["heartbeat_at"] = store.now()
 
     store.change(fac_id, who, "test_result_saved", apply)
 
@@ -319,16 +355,31 @@ def _finish(fac_id: str, number: int, run_id: str, who: str, note: str) -> None:
     store.change(fac_id, who, "tests_finished", apply)
 
 
+def _is_stale_running(tests: dict[str, Any] | None) -> bool:
+    if not tests or tests.get("status") != "running":
+        return False
+    if is_active(tests.get("run_id", "")):
+        return False
+    owner_worker = str(tests.get("worker_id") or "")
+    # Another worker may be actively running this test; only mark interrupted
+    # once its heartbeat has gone stale past the grace window.
+    if owner_worker and owner_worker != _WORKER_ID:
+        last_seen = tests.get("heartbeat_at") or tests.get("started_at")
+        if isinstance(last_seen, (int, float)) and (store.now() - float(last_seen)) < _STALE_RUN_GRACE_SECONDS:
+            return False
+    return True
+
+
 def settle_interrupted(record: dict[str, Any], who: str = "system") -> dict[str, Any]:
     """A run recorded as running that no thread in this server is working on was cut off (a restart): end it, plainly."""
-    stale = [v for v in record["versions"] if v.get("tests") and v["tests"].get("status") == "running" and not is_active(v["tests"].get("run_id", ""))]
+    stale = [v for v in record["versions"] if _is_stale_running(v.get("tests"))]
     if not stale:
         return record
 
     def apply(rec: dict[str, Any]) -> None:
         for v in rec["versions"]:
             tests = v.get("tests")
-            if tests and tests.get("status") == "running" and not is_active(tests.get("run_id", "")):
+            if _is_stale_running(tests):
                 tests.update(status="finished", passed=False, finished_at=store.now(),
                              note="The test run was cut off because the server restarted. Run the tests again.")
 

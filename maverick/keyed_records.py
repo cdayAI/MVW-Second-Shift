@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ TABLE = "second_shift_keyed_records"
 _SETS = "second_shift_keyed_sets"
 _COUNTS = "second_shift_keyed_counts"
 _READY: set[str] = set()
+_READY_LOCK = threading.Lock()
 _SCHEMA_LOCK = 0x53534B4559
 _SCHEMA = f"""
     CREATE TABLE IF NOT EXISTS {_SETS} (address text PRIMARY KEY);
@@ -50,10 +52,13 @@ class KeyedRecords:
         dsn = records._dsn()
         if dsn in _READY:
             return
-        with records._transaction() as cursor:
-            records._run(cursor, "SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
-            cursor.execute(_SCHEMA, prepare=False)
-        _READY.add(dsn)
+        with _READY_LOCK:
+            if dsn in _READY:
+                return
+            with records._transaction() as cursor:
+                records._run(cursor, "SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
+                cursor.execute(_SCHEMA, prepare=False)
+            _READY.add(dsn)
 
     def indexed_key(self, key: str) -> tuple[str, bytes]:
         """Prepare and resolve the exact address and digest of an indexed read."""

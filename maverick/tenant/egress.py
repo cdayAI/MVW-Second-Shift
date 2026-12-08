@@ -53,8 +53,8 @@ def load_tenant_egress(tenant: str | None = "__active__") -> dict:
         cfg = load_config() or {}
         if config_source_errors(include_tenant=True):
             return dict(_UNREADABLE_CONFIG_PLANE)
-    except Exception:  # pragma: no cover -- config never blocks egress
-        return {}
+    except Exception:  # pragma: no cover -- fail closed when config cannot be read
+        return dict(_UNREADABLE_CONFIG_PLANE)
     tid = _resolve_tenant(tenant)
     if tid:
         per = ((cfg.get("tenancy", {}) or {}).get("egress", {}) or {}).get(tid)

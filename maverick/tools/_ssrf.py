@@ -62,6 +62,10 @@ _SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
 
 def address_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """True for any address a guarded fetch must never connect to."""
+    if ip.version == 6:
+        embedded = _embedded_ipv4(ip)
+        if embedded is not None and address_is_blocked(embedded):
+            return True
     return (
         ip.is_private
         or ip.is_loopback

@@ -89,6 +89,13 @@ _tenant_namespace_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
 _tenant_namespace_lock = threading.Lock()
 
 
+_RESERVED_TENANT_SENTINELS = frozenset({
+    "__default__",
+    "__maverick_no_tenant__",
+    "__active__",
+})
+
+
 def canonical_tenant_id(tenant: str) -> str:
     """Return the portable canonical identity for a named tenant.
 
@@ -99,6 +106,8 @@ def canonical_tenant_id(tenant: str) -> str:
     if not isinstance(tenant, str) or not tenant:
         raise InvalidTenantError("tenant id is required")
     canonical = unicodedata.normalize("NFC", tenant)
+    if canonical.casefold() in _RESERVED_TENANT_SENTINELS:
+        raise InvalidTenantError("tenant id is a reserved internal name")
     # Check the identity before path encoding: a trailing space becomes ``%20``
     # in the portable segment and would otherwise bypass the Win32 alias guard.
     if canonical.endswith((".", " ")):

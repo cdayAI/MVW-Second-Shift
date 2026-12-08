@@ -22,30 +22,44 @@ class Resolver:
         self.client = jwt_mod.PyJWKClient(uri, timeout=FETCH_TIMEOUT,
                                         cache_keys=False, cache_jwk_set=False)
         self.lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self.keys = ()
         self.expires = 0.0
         self.last_attempt = float("-inf")
         self.users = 0  # protected by the registry lock
 
-    def key(self, kid):
-        # One fetch per resolver even during concurrent cold starts/rotation.
-        with self.lock:
-            now = time.monotonic()
-            fresh = now < self.expires
-            if fresh:
+    def _cached_key(self, kid, now):
+        with self._state_lock:
+            if now < self.expires:
                 for key in self.keys:
                     if key.key_id == kid:
                         return key.key
-            else:
-                self.keys = ()  # expiry is a hard boundary, including outages
+        return None
+
+    def key(self, kid):
+        # Fast path: serve known fresh keys without blocking behind an in-flight
+        # network refresh triggered by a forged or unknown kid.
+        cached = self._cached_key(kid, time.monotonic())
+        if cached is not None:
+            return cached
+        # One fetch per resolver even during concurrent cold starts/rotation.
+        with self.lock:
+            now = time.monotonic()
+            cached = self._cached_key(kid, now)
+            if cached is not None:
+                return cached
+            with self._state_lock:
+                if now >= self.expires:
+                    self.keys = ()  # expiry is a hard boundary, including outages
             if now < self.last_attempt + REFRESH_COOLDOWN:
                 raise ResolverError("signing key refresh is temporarily unavailable")
             self.last_attempt = now
             keys = tuple(self.client.get_signing_keys(refresh=True))
             if not 1 <= len(keys) <= MAX_KEYS:
                 raise ResolverError("invalid signing key set size")
-            self.keys = keys
-            self.expires = time.monotonic() + FRESH_SECONDS
+            with self._state_lock:
+                self.keys = keys
+                self.expires = time.monotonic() + FRESH_SECONDS
             for key in keys:
                 if key.key_id == kid:
                     return key.key

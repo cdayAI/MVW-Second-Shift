@@ -33,8 +33,11 @@ log = logging.getLogger(__name__)
 
 def _section() -> dict:
     try:
-        from .config import load_config
-        return ((load_config() or {}).get("auth") or {}).get("proxy") or {}
+        from .config import config_source_errors, load_config
+        cfg = load_config() or {}
+        if config_source_errors(include_tenant=False):
+            return {}
+        return ((cfg.get("auth") or {}).get("proxy") or {})
     except Exception:
         return {}
 
@@ -125,7 +128,12 @@ def proxy_trusts(client_host: str | None) -> bool:
         if peer is None:
             return False
         return any(peer in network for network in _parse_trusted_networks(trusted))
-    return _trust_loopback_fallback() and client_host in _LOOPBACK
+    if not _trust_loopback_fallback():
+        return False
+    if client_host in _LOOPBACK:
+        return True
+    peer = _normalized_peer(client_host)
+    return peer is not None and peer.is_loopback
 
 
 def warn_if_untrusted_proxy_config() -> None:

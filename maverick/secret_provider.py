@@ -98,6 +98,9 @@ def _safe(name: str) -> bool:
     return bool(name) and all(ch in _SAFE_NAME for ch in name)
 
 
+_MAX_SECRET_FILE_BYTES = 64 * 1024
+
+
 def _from_file(name: str) -> str | None:
     """Read ``<dir>/<name>`` (or its lowercase sibling). Returns the trimmed
     contents, or ``None`` if the file is absent/unreadable. A trailing newline
@@ -106,16 +109,28 @@ def _from_file(name: str) -> str | None:
     base = _secrets_dir()
     if base is None or not _safe(name):
         return None
+    try:
+        resolved_base = base.resolve()
+    except OSError:
+        return None
     for candidate in (name, name.lower()):
         if not _safe(candidate):
             continue
         path = base / candidate
         try:
-            if path.is_file():
-                value = path.read_text(encoding="utf-8").rstrip("\r\n")
-                # An empty file holds no secret: it must not mask the env value.
-                return value or None
-        except (OSError, UnicodeDecodeError) as e:  # unreadable file: fall through to env
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(resolved_base)
+            if not resolved.is_file():
+                continue
+            with resolved.open("rb") as fh:
+                raw = fh.read(_MAX_SECRET_FILE_BYTES + 1)
+            if len(raw) > _MAX_SECRET_FILE_BYTES:
+                log.warning("secret file %s exceeds %d-byte cap; ignoring", path, _MAX_SECRET_FILE_BYTES)
+                continue
+            value = raw.decode("utf-8").rstrip("\r\n")
+            # An empty file holds no secret: it must not mask the env value.
+            return value or None
+        except (OSError, ValueError, UnicodeDecodeError) as e:  # unreadable or escaping base: fall through
             log.warning("secret file %s unreadable (%s); falling back to env", path, e)
     return None
 

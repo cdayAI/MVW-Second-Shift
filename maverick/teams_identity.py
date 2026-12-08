@@ -413,10 +413,15 @@ def reachable_people() -> list[dict]:
 # ------------------------------------------------------ one-time codes
 
 
+_LINK_CODE_FAIL_WINDOW = 900.0
+_LINK_CODE_MAX_FAILURES = 5
+_link_code_failures: dict[str, list[float]] = {}
+
+
 def issue_link_code(principal: object, *, actor: str = "") -> str:
     """A one-time code the person sends the bot as ``link <code>``. Shown once."""
     who = normalize_principal(principal)
-    code = secrets.token_hex(4).upper()
+    code = secrets.token_hex(16).upper()
     now = time.time()
     with _locked() as data:
         _prune_codes(data, now)
@@ -433,7 +438,7 @@ def redeem_link_code(code: object, teams_id: object, *, conversation: dict | Non
     """Link the Teams account that sent ``code``. Returns the user, or ``None``
     for a wrong, used or expired code. Never accepted while Entra sign-in is on."""
     text = str(code or "").strip()
-    if not 6 <= len(text) <= 16:
+    if not 6 <= len(text) <= 64:
         return None
     try:
         from .oidc import oidc_enabled
@@ -447,15 +452,23 @@ def redeem_link_code(code: object, teams_id: object, *, conversation: dict | Non
         return None
     now = time.time()
     with _locked() as data:
+        cutoff = now - _LINK_CODE_FAIL_WINDOW
+        recent = [ts for ts in _link_code_failures.get(key, ()) if ts >= cutoff]
+        if len(recent) >= _LINK_CODE_MAX_FAILURES:
+            _link_code_failures[key] = recent
+            return None
         codes_before = len(data["codes"])
         _prune_codes(data, now)
         digest = _code_digest(text)
         row = data["codes"].get(digest)
         if (not isinstance(row, dict)
                 or (key not in data["links"] and len(data["links"]) >= MAX_LINKS)):
+            recent.append(now)
+            _link_code_failures[key] = recent
             if len(data["codes"]) != codes_before:
                 _write(data)
             return None
+        _link_code_failures.pop(key, None)
         del data["codes"][digest]
         data["links"][key] = {"principal": row["principal"], "upn": "",
                               "linked_by": str(row.get("issued_by") or ""), "linked_at": now}
