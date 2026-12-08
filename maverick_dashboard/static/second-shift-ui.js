@@ -2397,59 +2397,6 @@ window.mvReveal = function (element, options) {
   element.focus({preventScroll: true});
 };
 
-// The Copilot's scripts (second-shift-product-operations.js, then
-// second-shift-copilot.js) are not part of the page's first download: on a slow
-// phone link they took bandwidth from the stylesheet and the first paint.
-// They load once the page is idle, or at once when someone opens the Copilot
-// first (its button, or any [data-copilot-toggle]); that open waits for them
-// and then happens. A selection a page makes meanwhile is kept for them in
-// window.SecondShiftCopilotEarlySelection.
-(function () {
-  'use strict';
-  var fab = document.getElementById('mv-copilot-fab');
-  if (!fab || !fab.dataset.copilotSrc || !fab.dataset.operationsSrc) return;
-  var state = 'idle', pending = null;
-  document.addEventListener('second-shift:copilot-selection', function (event) {
-    window.SecondShiftCopilotEarlySelection = event.detail || null;
-  });
-  function ready() {
-    state = 'ready'; fab.removeAttribute('aria-busy');
-    if (pending) { var opener = pending; pending = null; opener.click(); }
-  }
-  function loaded() { return state === 'ready' || fab.dataset.copilotReady === 'true'; }
-  function load() {
-    if (state !== 'idle' || loaded()) return;
-    state = 'loading';
-    var sources = [fab.dataset.operationsSrc, fab.dataset.copilotSrc];
-    // The reply renderer: pages without the chat already have it, others load it first.
-    if (!window.lwMarkdown && fab.dataset.markdownSrc) sources.unshift(fab.dataset.markdownSrc);
-    var scripts = sources.map(function (src) {
-      var script = document.createElement('script');
-      script.src = src; script.async = false;   // in order, like the deferred tags they replace
-      document.head.appendChild(script);
-      return script;
-    });
-    var last = scripts[scripts.length - 1];
-    last.addEventListener('load', ready);
-    last.addEventListener('error', function () { state = 'idle'; pending = null; fab.removeAttribute('aria-busy'); });
-  }
-  window.mvLoadCopilot = load;
-  document.addEventListener('click', function (event) {
-    if (loaded()) return;
-    var target = event.target instanceof Element ? event.target : null;
-    var opener = target && target.closest('#mv-copilot-fab, [data-copilot-toggle]');
-    if (!opener) return;
-    event.preventDefault(); event.stopImmediatePropagation();
-    pending = opener; fab.setAttribute('aria-busy', 'true');
-    load();
-  }, true);
-  function whenIdle() {
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(load, {timeout: 3000});
-    else setTimeout(load, 1500);
-  }
-  if (document.readyState === 'complete') whenIdle(); else window.addEventListener('load', whenIdle, {once: true});
-})();
-
 // Phones: the top bar's controls need two 44 px rows (109 px), too much of a
 // small screen to cover while reading. Scrolling down tucks the bar away;
 // scrolling up, the top of the page, a focus inside it or an open menu or

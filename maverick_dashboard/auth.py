@@ -931,14 +931,9 @@ _break_glass_last_audit: list[float | None] = [None]
 
 
 def _audit_break_glass(connection) -> None:
-    """Require an audit record for every write and sample read-only requests."""
+    """Require a durable audit record on every break-glass token request (reads and writes)."""
     import time as _time
 
-    now = _time.monotonic()
-    last = _break_glass_last_audit[0]
-    sampled_read = getattr(connection, "method", None) in {"GET", "HEAD", "OPTIONS"}
-    if sampled_read and last is not None and now - last < _BREAK_GLASS_AUDIT_INTERVAL:
-        return
     from maverick.audit import EventKind, audit_event
 
     client = connection.client.host if getattr(connection, "client", None) else ""
@@ -949,10 +944,7 @@ def _audit_break_glass(connection) -> None:
             status_code=503,
             detail="The activity record is unavailable, so the dashboard token cannot be used right now.",
         )
-    # Start the window only once a row exists: a refused audit leaves it open so
-    # the next request is refused too instead of being admitted unrecorded.
-    if sampled_read:
-        _break_glass_last_audit[0] = now
+    _break_glass_last_audit[0] = _time.monotonic()
 
 
 def _api_key_bearer(connection) -> str:

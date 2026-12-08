@@ -94,9 +94,12 @@ class _CallbackAccessLogFilter(logging.Filter):
             # Login can carry a nested callback query. Free-form model names
             # and unvalidated owned-agent IDs can contain private pasted text.
             # Exact approval review IDs can identify private employee work.
-            if separator and unquote(path).rstrip("/").endswith(
-                ("/connections", "/auth/login", "/auth/callback", "/flow/approve", "/api/v1/workspace-copilot/model",
-                 "/api/v1/workspace-copilot/owned-agent", "/approvals")
+            cleaned = unquote(path).rstrip("/")
+            if separator and (
+                cleaned.endswith(
+                    ("/connections", "/auth/login", "/auth/callback", "/flow/approve", "/approvals")
+                )
+                or "/api/v1/workspace-copilot/" in f"{cleaned}/"
             ):
                 record.args = (*args[:2], f"{path}?[redacted]", *args[3:])
         return True
@@ -599,7 +602,6 @@ def _warm_dashboard_worker() -> None:
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     """Check sign-in and start timers under the single deployment lease."""
-    from functools import partial
 
     from maverick.control_plane_lease import acquire as _acquire_control_plane
     from maverick.control_plane_lease import current, release
@@ -654,7 +656,27 @@ async def _lifespan(app: FastAPI):
     finally:
         if root is not None:
             close_rate_connections()
-        await run_in_threadpool(partial(close_postgres_pools, timeout=5))
+        def _close_all_postgres() -> None:
+            from maverick.world_model_backends import close_shared_postgres_worlds
+
+            from . import _shared
+            try:
+                from maverick import killswitch
+                with killswitch._shared_world_lock:
+                    sw, killswitch._shared_world = killswitch._shared_world, None
+                if sw is not None:
+                    with suppress(Exception):
+                        sw.close()
+            except Exception:
+                pass
+            with _shared._world_open_lock:
+                pg_world = _shared._world_cache.pop("__postgres__", None)
+            if pg_world is not None:
+                with suppress(Exception):
+                    pg_world.close()
+            close_shared_postgres_worlds()
+            close_postgres_pools(timeout=5)
+        await run_in_threadpool(_close_all_postgres)
         if owns_lease:
             release()
 
@@ -974,18 +996,6 @@ app.include_router(copilot_studio_gate_router)
 from .factory_page import create_factory_router  # noqa: E402
 
 app.include_router(create_factory_router(templates))
-
-_DOCS_CSP = (
-    "default-src 'self'; "
-    "img-src 'self' data: https:; "
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "script-src 'self' 'nonce-{script_nonce}' https://cdn.jsdelivr.net; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'none'; "
-    "form-action 'self'; "
-    "object-src 'none'"
-)
 
 # {script_nonce} is filled per response by the security-header middleware.
 _DEFAULT_CSP = (
@@ -1394,11 +1404,7 @@ def _browser_auth_refusal(request: Request) -> Response | None:
         if not auth_boundary.auth_genuinely_off():
             explicit_oidc_bearer = (_configured_oidc_bearer_present(request)
                                     or _api_key_bearer_present(request))
-            if (
-                not explicit_oidc_bearer
-                and not _is_same_origin(request)
-                and _allowed_extension_origin(request) is None
-            ):
+            if not explicit_oidc_bearer and not _is_same_origin(request):
                 return JSONResponse(
                     {
                         "detail": "cross-site request blocked - for your security, "
@@ -1486,7 +1492,7 @@ def _browser_auth_refusal(request: Request) -> Response | None:
             from .invites import invites_enabled, local_session_principal
 
             if invites_enabled() and local_session_principal(request) is not None:
-                if not _is_same_origin(request) and _allowed_extension_origin(request) is None:
+                if not _is_same_origin(request):
                     return JSONResponse(
                         {
                             "detail": "cross-site request blocked — for your "
@@ -1525,12 +1531,19 @@ def _browser_auth_refusal(request: Request) -> Response | None:
                 or _api_key_bearer_present(request)):
             return None
         _auth_metrics.record_auth_failure("bad_token")
+        if _record_bad_token_attempt(request):
+            return JSONResponse(
+                {"detail": "Too many failed authentication attempts. Wait briefly and try again."},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
     if non_static_auth_configured():
         # The static operator token composes with proxy/OIDC/SAML/invite browser
-        # identities. Ambient authority remains CSRF-gated; the dependency then
-        # verifies the actual identity and rejects a missing/invalid session.
-        if not _is_same_origin(request) and _allowed_extension_origin(request) is None:
+        # identities. Ambient authority remains strictly same-origin CSRF-gated;
+        # the dependency then verifies the actual identity and rejects a missing
+        # or invalid session.
+        if not _is_same_origin(request):
             return JSONResponse(
                 {
                     "detail": "cross-site request blocked - for your security, "
@@ -1544,6 +1557,52 @@ def _browser_auth_refusal(request: Request) -> Response | None:
     # rule watches (a flood here means someone is probing the token).
     _auth_metrics.record_auth_failure("bad_token")
     return JSONResponse({"detail": "unauthorized"}, status_code=401)
+
+
+_BAD_TOKEN_WINDOW_SECONDS = 60.0
+_BAD_TOKEN_MAX_PER_WINDOW = 40
+_BAD_TOKEN_ATTEMPTS: dict[str, list[float]] = {}
+_BAD_TOKEN_LOCK = threading.Lock()
+
+
+def _record_bad_token_attempt(request: Request) -> bool:
+    """Record a failed static bearer attempt; return True when the caller is throttled."""
+    client = request.client.host if request.client else ""
+    if not client:
+        return False
+    try:
+        from maverick.proxy_auth import proxy_trusts
+
+        if proxy_trusts(client):
+            xff = request.headers.get("x-forwarded-for", "")
+            if xff:
+                hops = [hop.strip() for hop in xff.split(",") if hop.strip()]
+                for hop in reversed(hops):
+                    if not proxy_trusts(hop):
+                        client = hop
+                        break
+    except Exception:
+        pass
+    now = time.monotonic()
+    cutoff = now - _BAD_TOKEN_WINDOW_SECONDS
+    with _BAD_TOKEN_LOCK:
+        attempts = [ts for ts in _BAD_TOKEN_ATTEMPTS.get(client, ()) if ts > cutoff]
+        attempts.append(now)
+        _BAD_TOKEN_ATTEMPTS.pop(client, None)
+        _BAD_TOKEN_ATTEMPTS[client] = attempts
+        if len(_BAD_TOKEN_ATTEMPTS) > 2048:
+            for key in list(_BAD_TOKEN_ATTEMPTS):
+                kept = [ts for ts in _BAD_TOKEN_ATTEMPTS[key] if ts > cutoff]
+                if kept:
+                    _BAD_TOKEN_ATTEMPTS[key] = kept
+                else:
+                    _BAD_TOKEN_ATTEMPTS.pop(key, None)
+            while len(_BAD_TOKEN_ATTEMPTS) > 2048:
+                oldest = next(iter(_BAD_TOKEN_ATTEMPTS))
+                if oldest == client and len(_BAD_TOKEN_ATTEMPTS) == 1:
+                    break
+                _BAD_TOKEN_ATTEMPTS.pop(oldest, None)
+        return len(attempts) > _BAD_TOKEN_MAX_PER_WINDOW
 
 class _BrowserAuthMiddleware:
     """Apply the browser admission and same-origin checks before routing."""
@@ -1588,7 +1647,7 @@ def _not_found_page(request: Request):
     return templates.TemplateResponse(
         request,
         "404.html",
-        {"path": request.url.path},
+        {"path": _safe_error_path(request.url.path)},
         status_code=404,
     )
 
@@ -1654,7 +1713,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
                 "status": status,
                 "title": title,
                 "message": message,
-                "path": request.url.path,
+                "path": _safe_error_path(request.url.path),
                 "gate": gate,
                 "reauthenticate": reauthenticate,
                 "feature": {},
@@ -1668,6 +1727,15 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     if reauthenticate:
         body["reauthenticate"] = reauthenticate
     return JSONResponse(body, status_code=exc.status_code, headers=headers)
+
+
+def _safe_error_path(raw: str | None) -> str:
+    """Return a safe single-slash local path for error-page Reload links."""
+    if not isinstance(raw, str) or not raw.startswith("/") or raw.startswith("//"):
+        return "/"
+    if "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "/"
+    return raw
 
 
 @app.exception_handler(RequestValidationError)
@@ -1708,8 +1776,17 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     if _wants_html(request):
         return templates.TemplateResponse(
             request,
-            "500.html",
-            {"path": request.url.path},
+            "error.html",
+            {
+                "status": 400,
+                "title": "Check your request",
+                "message": "One or more values in this request could not be accepted.",
+                "path": _safe_error_path(request.url.path),
+                "gate": None,
+                "reauthenticate": "",
+                "feature": {},
+                "action": {},
+            },
             status_code=400,
         )
     if route_path(request) == "/api/v1/connection-setup" or route_path(request).startswith(
@@ -1744,25 +1821,25 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
                 "msg": messages[field] if field else "Check the connection fields and remove unsupported fields.",
             })
         return JSONResponse({"detail": errors}, status_code=422, headers={"Cache-Control": "no-store"})
-    # exc.errors() can embed the raw request body (bytes) in 'input' when the
-    # client sent a wrong/garbage Content-Type; json.dumps can't serialize bytes,
-    # so a 422 turned into an opaque 500. jsonable_encoder coerces bytes -> str.
+    # Never echo raw rejected input values or Pydantic custom error context back
+    # to callers: an accidental credential in a rejected field must not leak.
     from fastapi.encoders import jsonable_encoder
 
-    errors = jsonable_encoder(exc.errors())
-    if route_path(request).startswith(_EVIDENCE_GATEWAY_PREFIX) or route_path(request).startswith(
-        _OWNER_SECRET_PREFIXES
-    ):
-        for error in errors:
-            if isinstance(error, dict) and "input" in error:
-                error["input"] = "[redacted]"
+    raw_errors = jsonable_encoder(exc.errors())
+    errors = []
+    for error in raw_errors:
+        if isinstance(error, dict):
+            cleaned = {k: v for k, v in error.items() if k not in {"input", "ctx"}}
+            if route_path(request).startswith(_EVIDENCE_GATEWAY_PREFIX) or route_path(request).startswith(
+                _OWNER_SECRET_PREFIXES
+            ):
+                cleaned["input"] = "[redacted]"
+            errors.append(cleaned)
+        else:
+            errors.append(error)
     try:
         return JSONResponse({"detail": errors}, status_code=422)
     except ValueError:
-        # The error echoes the rejected input. A lone surrogate in a JSON string
-        # cannot be written as UTF-8 (UnicodeEncodeError) and a non-finite number
-        # (NaN, Infinity) is not JSON at all: escape the first and name the
-        # second as a string instead of answering 500.
         safe = json.loads(json.dumps({"detail": errors}), parse_constant=str)
         return Response(json.dumps(safe), status_code=422, media_type="application/json")
 
@@ -1776,7 +1853,7 @@ async def overflow_exception_handler(request: Request, exc: OverflowError):
         return templates.TemplateResponse(
             request,
             "404.html",
-            {"path": request.url.path},
+            {"path": _safe_error_path(request.url.path)},
             status_code=404,
         )
     return JSONResponse({"detail": "not found"}, status_code=404)
@@ -1804,7 +1881,7 @@ async def rbac_store_exception_handler(request: Request, exc: _RbacStoreError):
     if _wants_html(request):
         return templates.TemplateResponse(request, "error.html", {
             "status": 503, "title": "Access roles unavailable", "message": detail,
-            "path": request.url.path, "gate": "", "reauthenticate": "", "feature": {},
+            "path": _safe_error_path(request.url.path), "gate": "", "reauthenticate": "", "feature": {},
         }, status_code=503)
     return JSONResponse({"detail": detail, "code": "access_roles_unavailable"}, status_code=503)
 
@@ -1824,7 +1901,7 @@ async def world_backend_refused_handler(request: Request, exc: _WorldBackendUnre
     if _wants_html(request):
         return templates.TemplateResponse(request, "error.html", {
             "status": 503, "title": "Records database unavailable", "message": detail,
-            "path": request.url.path, "gate": "", "reauthenticate": "", "feature": {},
+            "path": _safe_error_path(request.url.path), "gate": "", "reauthenticate": "", "feature": {},
         }, status_code=503)
     return JSONResponse({"detail": detail, "code": "records_database_refused"}, status_code=503)
 
@@ -1851,10 +1928,17 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     log.error("dashboard failure reference=%s time=%s action=%s route=%s",
               reference, occurred_at, request.method, route,
               exc_info=(type(exc), exc, exc.__traceback__))
-    headers = {"Cache-Control": "private, no-store", "X-Second-Shift-Failure-Reference": reference}
+    script_nonce = getattr(request.state, "csp_script_nonce", None)
+    if not isinstance(script_nonce, str) or not script_nonce:
+        script_nonce = secrets.token_urlsafe(16)
+        request.state.csp_script_nonce = script_nonce
+    mutable = MutableHeaders(headers={
+        "Cache-Control": "private, no-store",
+        "X-Second-Shift-Failure-Reference": reference,
+    })
     # Starlette emits catch-all responses outside the security middleware.
-    if _is_exact_approval_review_get(request, route_path(request)):
-        headers.update(_EXACT_APPROVAL_REVIEW_HEADERS)
+    _set_security_headers(request, mutable, script_nonce)
+    headers = dict(mutable.items())
     from maverick.service_status import READ_ONLY_REFUSAL, database_refusal, is_read_only_error
 
     # A write refused by a read-only database says what broke, that
@@ -1923,7 +2007,7 @@ def _set_security_headers(request: Request, headers: MutableHeaders, script_nonc
     # otherwise pin to https and break.
     if (
         request.url.scheme == "https"
-        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
     ):
         headers.setdefault(
             "Strict-Transport-Security",
@@ -1941,10 +2025,7 @@ def _set_security_headers(request: Request, headers: MutableHeaders, script_nonc
     #   - object-src 'none', base-uri 'none' → kill plugin + <base> tricks
     # This matters because the dashboard renders agent-produced text;
     # if any of it ever reaches an HTML sink, CSP is the backstop.
-    if path == "/redoc":
-        csp = _DOCS_CSP.format(script_nonce=script_nonce)
-    else:
-        csp = _DEFAULT_CSP.format(script_nonce=script_nonce)
+    csp = _DEFAULT_CSP.format(script_nonce=script_nonce)
     headers.setdefault("Content-Security-Policy", csp)
 
 
@@ -2479,9 +2560,18 @@ def main() -> None:
     args = parser.parse_args()
 
     if not _is_loopback_host(args.host) and not _dashboard_token():
-        raise SystemExit(
-            "Refusing to bind to a non-loopback host without MAVERICK_DASHBOARD_TOKEN set."
-        )
+        oidc_ready = False
+        try:
+            from maverick.oidc import login_enabled, oidc_enabled
+
+            oidc_ready = bool(oidc_enabled() or login_enabled())
+        except Exception:
+            oidc_ready = False
+        if not oidc_ready:
+            raise SystemExit(
+                "Refusing to bind to a non-loopback host without OIDC sign-in or "
+                "SECOND_SHIFT_DASHBOARD_TOKEN configured."
+            )
     try:
         from maverick.logging_config import configure_logging
 

@@ -52,20 +52,30 @@ def _error(status: int, code: int, message: str, request: Request | None = None)
                         status_code=status, headers=headers)
 
 
-async def _read_body(request: Request) -> bytes:
+async def _read_body(request: Request, *, deadline: float | None = None) -> bytes:
     declared = request.headers.get("content-length")
     if declared:
         try:
-            if int(declared) > gate.MAX_BODY_BYTES:
+            length = int(declared)
+            if length < 0:
+                raise gate.BadRequest("Content-Length cannot be negative.")
+            if length > gate.MAX_BODY_BYTES:
                 raise gate.BadRequest("The request is too large.", 413, gate.ERR_TOO_LARGE)
         except ValueError:
             raise gate.BadRequest("Content-Length is not a number.") from None
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(chunk) > gate.MAX_BODY_BYTES - len(body):
-            raise gate.BadRequest("The request is too large.", 413, gate.ERR_TOO_LARGE)
-        body.extend(chunk)
-    return bytes(body)
+
+    async def _collect() -> bytes:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(chunk) > gate.MAX_BODY_BYTES - len(body):
+                raise gate.BadRequest("The request is too large.", 413, gate.ERR_TOO_LARGE)
+            body.extend(chunk)
+        return bytes(body)
+
+    if deadline is None:
+        return await _collect()
+    remaining = max(deadline - time.monotonic(), 0.05)
+    return await asyncio.wait_for(_collect(), timeout=remaining)
 
 
 async def _authenticate(request: Request, started: float):
@@ -88,13 +98,15 @@ async def _authenticate(request: Request, started: float):
 async def validate(request: Request):
     """Setup check: ready only when Second Shift can make decisions."""
     started = time.monotonic()
-    try:
-        await _read_body(request)
-    except gate.BadRequest as exc:
-        return _error(exc.status, exc.code, exc.message, request)
     settings, failure = await _authenticate(request, started)
     if failure is not None:
         return failure
+    try:
+        await _read_body(request, deadline=started + _DEADLINE_SECONDS)
+    except gate.BadRequest as exc:
+        return _error(exc.status, exc.code, exc.message, request)
+    except TimeoutError:
+        return _error(408, gate.ERR_UNAVAILABLE, "The request body did not arrive in time.", request)
     problem = await run_in_threadpool(gate.ready_problem, settings)
     if problem:
         return _error(503, gate.ERR_UNAVAILABLE, problem, request)
@@ -105,13 +117,25 @@ async def validate(request: Request):
 async def analyze_tool_execution(request: Request):
     """Allow or block one proposed tool call."""
     started = time.monotonic()
-    try:
-        body = await _read_body(request)
-    except gate.BadRequest as exc:
-        return _error(exc.status, exc.code, exc.message, request)
     settings, failure = await _authenticate(request, started)
     if failure is not None:
         return failure
+    try:
+        body = await _read_body(request, deadline=started + _DEADLINE_SECONDS)
+    except gate.BadRequest as exc:
+        return _error(exc.status, exc.code, exc.message, request)
+    except TimeoutError:
+        log.warning("copilot_studio_gate: request body timed out before decision")
+        blocked = settings.on_error != "allow"
+        verdict = gate.Verdict(
+            blocked,
+            "timeout",
+            ("Second Shift blocked this action: it could not read this request in time. Try again shortly."
+             if blocked else
+             "Second Shift could not read this request in time and allowed it per deployment policy."),
+            gate.CODE_UNAVAILABLE,
+        )
+        return JSONResponse(verdict.body())
     try:
         tool_request = gate.parse_request(body)
     except gate.BadRequest as exc:
@@ -124,9 +148,15 @@ async def analyze_tool_execution(request: Request):
             run_in_threadpool(gate.decide, tool_request, settings), timeout=max(remaining, 0.05))
     except TimeoutError:
         log.warning("copilot_studio_gate: no decision within the time limit")
-        verdict = gate.Verdict(settings.on_error != "allow", "timeout",
-                               "Second Shift blocked this action: it could not check this request "
-                               "in time. Try again shortly.", gate.CODE_UNAVAILABLE)
+        blocked = settings.on_error != "allow"
+        verdict = gate.Verdict(
+            blocked,
+            "timeout",
+            ("Second Shift blocked this action: it could not check this request in time. Try again shortly."
+             if blocked else
+             "Second Shift could not check this request in time and allowed it per deployment policy."),
+            gate.CODE_UNAVAILABLE,
+        )
     log.debug("copilot_studio_gate: %s in %.0f ms", verdict.rule, (time.monotonic() - started) * 1000)
     return JSONResponse(verdict.body())
 

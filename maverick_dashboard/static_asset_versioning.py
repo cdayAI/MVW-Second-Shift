@@ -22,9 +22,17 @@ class AssetVersions:
         self._versions: dict[str, tuple[tuple, str]] = {}
 
     def version(self, name: str) -> str:
-        if not name or "/" in name or "\\" in name or name.startswith("."):
+        if not name or "\\" in name or name.startswith(("/", ".")):
             return ""
-        path = self.directory / name
+        parts = name.split("/")
+        if any(not part or part in (".", "..") or part.startswith(".") for part in parts):
+            return ""
+        root = self.directory.resolve()
+        path = (self.directory / Path(*parts)).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            return ""
         try:
             before = path.stat()
             identity = (str(path), before.st_dev, before.st_ino, before.st_size,
@@ -127,7 +135,7 @@ class StaticCacheMiddleware:
         if scope.get("type") != "http" or not scope.get("path", "").startswith("/static/"):
             await self.app(scope, receive, send)
             return
-        name = scope["path"].rsplit("/", 1)[-1]
+        name = scope["path"].removeprefix("/static/")
         query = scope.get("query_string", b"").decode("latin-1")
         unchanged = False
 

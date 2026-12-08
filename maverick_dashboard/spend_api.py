@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import csv
 import io
+import sqlite3
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from maverick.external_agents import ExternalAgentsError
 from maverick.spend_reporting import report
+from maverick.world_model import WorldBackendUnreadable
 
 from ._shared import _world
 from .auth import require_permission
@@ -17,19 +19,33 @@ _HEADERS = {"Cache-Control": "private, no-store"}
 _TABLES = ("agents", "departments", "platforms", "months", "budgets")
 _COLUMNS = ("table", "label", "dollars", "runs", "budget_period", "spent_dollars", "limit_dollars",
             "projected_dollars", "over_limit", "projected_over_limit")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠")
+_FORMULA_STRIPPED_PREFIXES = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+
+
+def _database_error_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [ExternalAgentsError, OSError, ValueError, sqlite3.Error, WorldBackendUnreadable]
+    try:
+        import psycopg
+        types.append(psycopg.Error)
+    except ImportError:
+        pass
+    return tuple(types)
 
 
 def _report(request: Request) -> dict:
     require_permission(request, "view")
     try:
         return report(_world())
-    except (ExternalAgentsError, OSError, ValueError) as exc:
+    except _database_error_types() as exc:
         raise HTTPException(503, "Saved spending records could not be read. Try again.", headers=_HEADERS) from exc
 
 
 def _safe_label(value: str) -> str:
     """Keep exported labels as plain cells in spreadsheet programs."""
-    return "'" + value if value.startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")) else value
+    if value.startswith(_FORMULA_PREFIXES) or value.lstrip().startswith(_FORMULA_STRIPPED_PREFIXES):
+        return "'" + value
+    return value
 
 
 def create_spend_router(templates) -> APIRouter:

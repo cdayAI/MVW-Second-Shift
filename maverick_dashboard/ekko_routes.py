@@ -453,11 +453,14 @@ def ekko_revoke(request: Request, payload: DeviceIn) -> dict:
     observation stops at once. Recorded evidence stays until erased."""
     _require_same_origin(request)
     auth.require_permission(request, "operate")
+    from maverick import ekko_device_keys
+    from maverick.audit import EventKind
+    from maverick.paths import current_tenant_id
+
     store = _store(request, payload.device_id)
     enrollment = store.revoke_enrollment() if store.has_storage() else None
-    from maverick.audit import EventKind
-
-    _audit(EventKind.EKKO_CONSENT_CHANGED, state="revoked")
+    key_revoked = ekko_device_keys.revoke(_owner(request), _device_id(payload.device_id), tenant=current_tenant_id())
+    _audit(EventKind.EKKO_CONSENT_CHANGED, state="revoked", device_key_revoked=key_revoked)
     return {"revoked": enrollment is not None,
             "status": _status_data(request, payload.device_id)}
 
@@ -754,10 +757,13 @@ def ekko_forget_device(
 ) -> dict:
     _require_same_origin(request)
     auth.require_permission(request, "operate")
-    forgotten = _store(request, device_id).forget_device()
+    from maverick import ekko_device_keys
     from maverick.audit import EventKind
+    from maverick.paths import current_tenant_id
 
-    _audit(EventKind.EKKO_ERASE, scope="forgot_device", **forgotten)
+    forgotten = _store(request, device_id).forget_device()
+    key_revoked = ekko_device_keys.revoke(_owner(request), _device_id(device_id), tenant=current_tenant_id())
+    _audit(EventKind.EKKO_ERASE, scope="forgot_device", device_key_revoked=key_revoked, **forgotten)
     return {"forgotten": forgotten}
 
 

@@ -46,7 +46,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import teams_cards
-from .auth import caller_principal, require_permission
+from .auth import caller_principal, require_global_permission, require_permission
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -65,7 +65,7 @@ MAX_REQUEST_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 HTTP_TIMEOUT = 15.0
 DEDUP_CHANNEL = "teams"
-_LINK_CODE = re.compile(r"[0-9A-Fa-f]{6,16}")
+_LINK_CODE = re.compile(r"[0-9A-Fa-f]{6,64}")
 _GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -85,9 +85,11 @@ class TeamsSendError(Exception):
 # ------------------------------------------------------------ outbound HTTP
 
 
-def _bounded_json(response) -> object:
+def _bounded_json(response, *, deadline: float | None = None) -> object:
     body = bytearray()
     for chunk in response.iter_bytes(chunk_size=65536):
+        if deadline is not None and time.monotonic() > deadline:
+            raise TeamsSendError("Microsoft did not finish answering in time.", unknown=True)
         if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
             raise TeamsSendError("Microsoft's answer was larger than expected and was ignored.")
         body.extend(chunk)
@@ -104,9 +106,10 @@ def default_transport(method: str, url: str, *, headers: dict | None = None, jso
 
     if urlsplit(url).scheme != "https":
         raise TeamsSendError("Teams addresses must be https.")
+    deadline = time.monotonic() + float(timeout)
     with safe_client(url, timeout=timeout) as client:
         with client.stream(method, url, headers=headers or {}, json=json_body, data=data) as response:
-            return response.status_code, _bounded_json(response)
+            return response.status_code, _bounded_json(response, deadline=deadline)
 
 
 # ----------------------------------------------------------------- tokens
@@ -250,6 +253,16 @@ def verify_bot_token(token: str, *, app_id: str, keys: SigningKeys,
     kid = header.get("kid")
     if not isinstance(kid, str) or not 1 <= len(kid) <= 256:
         raise TeamsAuthError("invalid signing key identifier")
+    try:
+        unverified = jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError as exc:
+        raise TeamsAuthError("malformed token") from exc
+    if not isinstance(unverified, dict) or unverified.get("iss") != BOT_ISSUER:
+        raise TeamsAuthError("token issuer is not the Bot Connector")
+    raw_aud = unverified.get("aud")
+    aud_ok = raw_aud == app_id or (isinstance(raw_aud, list) and app_id in raw_aud)
+    if not aud_ok:
+        raise TeamsAuthError("token audience is not this app")
     key = keys.key_for(kid, required_endorsement=required_endorsement)
     try:
         claims = jwt.decode(token, key, algorithms=list(ALGORITHMS), audience=app_id,
@@ -857,23 +870,47 @@ def refresh_approval_cards(approval_id: int, *, world=None, bot: TeamsBot | None
 # -------------------------------------------------------------- web routes
 
 
+async def _read_webhook_body(request: Request) -> bytes:
+    """Read the Teams webhook body with a strict size cap and wall-clock deadline."""
+    import asyncio
+
+    declared = request.headers.get("content-length", "").strip()
+    if declared:
+        try:
+            length = int(declared)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="bad Content-Length") from None
+        if length < 0:
+            raise HTTPException(status_code=400, detail="bad Content-Length")
+        if length > MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="too large")
+
+    async def _collect() -> bytes:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(chunk) > MAX_REQUEST_BYTES - len(body):
+                raise HTTPException(status_code=413, detail="too large")
+            body.extend(chunk)
+        return bytes(body)
+
+    try:
+        return await asyncio.wait_for(_collect(), timeout=10.0)
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail="request timed out") from None
+
+
 @router.post(WEBHOOK_PATH)
 async def teams_webhook(request: Request) -> JSONResponse:
     """The bot's messaging endpoint. Teams sends a Bot Connector JWT with every call."""
     bot = await run_in_threadpool(build_bot)
     if bot is None:
         raise HTTPException(status_code=404, detail="Approvals in Teams are turned off.")
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
-        raise HTTPException(status_code=413, detail="too large")
-    body = await request.body()
-    if len(body) > MAX_REQUEST_BYTES:
-        raise HTTPException(status_code=413, detail="too large")
     try:
         claims = await run_in_threadpool(bot.verify, request.headers.get("Authorization", ""))
     except TeamsAuthError as exc:
         log.warning("teams: a request was refused: %s", exc)
         raise HTTPException(status_code=403, detail="not a verified Bot Connector request") from None
+    body = await _read_webhook_body(request)
     try:
         activity = json.loads(body or b"{}")
     except ValueError:
@@ -995,6 +1032,7 @@ def send_test(principal: str, *, transport=None, world=None) -> dict:
 async def teams_status(request: Request) -> dict:
     """Whether approvals in Teams are set up (administrators)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     return await run_in_threadpool(status)
 
 
@@ -1002,12 +1040,14 @@ async def teams_status(request: Request) -> dict:
 async def teams_test(request: Request) -> dict:
     """Check the bot's credentials and send a test card (administrators)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     return await run_in_threadpool(send_test, caller_principal(request) or "")
 
 
 @router.get("/api/v1/teams/links")
 async def teams_links(request: Request) -> dict:
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     from maverick import teams_identity
 
     try:
@@ -1020,6 +1060,7 @@ async def teams_links(request: Request) -> dict:
 async def teams_link(request: Request) -> dict:
     """Link a person's Teams account, by their Entra object id or user principal name (administrators)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     from maverick import teams_identity
 
     body = await _json_object(request)
@@ -1034,6 +1075,7 @@ async def teams_link(request: Request) -> dict:
 @router.delete("/api/v1/teams/links/{teams_id}")
 async def teams_unlink(request: Request, teams_id: str) -> dict:
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     from maverick import teams_identity
 
     try:
@@ -1053,6 +1095,7 @@ async def teams_link_code(request: Request) -> JSONResponse:
     The person sends ``link <code>`` to the bot in a personal chat. The code is
     shown once and never accepted while Entra sign-in is on."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     from maverick import teams_identity
     from maverick.oidc import oidc_enabled
 

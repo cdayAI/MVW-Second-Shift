@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import math
 import os
@@ -253,8 +254,15 @@ async def _consume_tx_once(tx_id: str, expires_at: int) -> bool:
         if tx_id in _CONSUMED_TX_IDS:
             return False
 
+        while len(_CONSUMED_TX_IDS) >= 10_000:
+            oldest = next(iter(_CONSUMED_TX_IDS))
+            _CONSUMED_TX_IDS.pop(oldest, None)
+
         _CONSUMED_TX_IDS[tx_id] = max(expires_at, now + 1)
         return True
+
+
+_MAX_TOKEN_RESPONSE_BYTES = 1_048_576
 
 
 async def _exchange_code_for_tokens(
@@ -268,9 +276,10 @@ async def _exchange_code_for_tokens(
 
     from maverick.governed_http import admit_client_request
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         admit_client_request(client, token_endpoint)
-        token_resp = await client.post(
+        async with client.stream(
+            "POST",
             token_endpoint,
             data={
                 "grant_type": "authorization_code",
@@ -280,9 +289,17 @@ async def _exchange_code_for_tokens(
                 "code_verifier": code_verifier,
             },
             auth=(cfg.client_id, cfg.client_secret),
-        )
-    token_resp.raise_for_status()
-    token_data = token_resp.json()
+        ) as token_resp:
+            token_resp.raise_for_status()
+            declared = token_resp.headers.get("content-length", "").strip()
+            if declared.isdigit() and int(declared) > _MAX_TOKEN_RESPONSE_BYTES:
+                raise ValueError("OIDC token response exceeded maximum allowed size")
+            chunks = bytearray()
+            async for chunk in token_resp.aiter_bytes():
+                if len(chunks) + len(chunk) > _MAX_TOKEN_RESPONSE_BYTES:
+                    raise ValueError("OIDC token response exceeded maximum allowed size")
+                chunks.extend(chunk)
+    token_data = json.loads(bytes(chunks) or b"{}")
     return token_data if isinstance(token_data, dict) else {}
 
 
@@ -501,7 +518,7 @@ async def auth_login(request: Request):
 
     cfg = load_oidc_config()
     try:
-        endpoints = resolve_endpoints(cfg)
+        endpoints = await asyncio.to_thread(resolve_endpoints, cfg)
     except OIDCError as exc:
         # Don't leak discovery internals; the operator misconfigured the IdP.
         log.warning("OIDC login: could not resolve authorization endpoint: %s", exc)
@@ -514,6 +531,7 @@ async def auth_login(request: Request):
     return_to = _safe_return_to(request.query_params.get("return_to"))
 
     tx_payload = {
+        "typ": "oidc_tx",
         "state": state,
         "cv": code_verifier,
         "nonce": nonce,
@@ -607,7 +625,7 @@ async def auth_callback(request: Request):
     # (1) transaction cookie
     raw_tx = request.cookies.get(TX_COOKIE)
     tx = verify_session(raw_tx, cfg.session_secret) if raw_tx else None
-    if not tx:
+    if not tx or tx.get("typ") not in (None, "oidc_tx"):
         log.warning("OIDC callback: missing/invalid transaction cookie")
         return _fail()
 
@@ -626,7 +644,7 @@ async def auth_callback(request: Request):
 
     # (3) resolve + https-check the token endpoint, then exchange the code.
     try:
-        endpoints = resolve_endpoints(cfg)
+        endpoints = await asyncio.to_thread(resolve_endpoints, cfg)
     except OIDCError as exc:
         log.warning("OIDC callback: could not resolve token endpoint: %s", exc)
         return _fail(tx.get("return_to"))
@@ -666,7 +684,7 @@ async def auth_callback(request: Request):
 
     # (4) verify the ID token — reuse the kernel verifier (no re-implementation).
     try:
-        principal = verify_oidc_token(id_token)
+        principal = await asyncio.to_thread(verify_oidc_token, id_token)
     except OIDCError:
         log.warning("OIDC callback: id_token verification failed")
         await asyncio.get_running_loop().run_in_executor(
@@ -679,7 +697,7 @@ async def auth_callback(request: Request):
     # the request nonce into the id_token).
     tx_nonce = str(tx.get("nonce") or "")
     tok_nonce = str((principal.claims or {}).get("nonce") or "")
-    if tx_nonce and not secrets.compare_digest(tok_nonce.encode(), tx_nonce.encode()):
+    if not tx_nonce or not secrets.compare_digest(tok_nonce.encode(), tx_nonce.encode()):
         log.warning("OIDC callback: id_token nonce mismatch (possible replay)")
         await asyncio.get_running_loop().run_in_executor(
             None, _shared_release_tx, tx_id

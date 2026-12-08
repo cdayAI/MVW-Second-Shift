@@ -619,7 +619,7 @@ def _verdict(state: str, checked: int, total: int, problems: list[dict]) -> dict
 
 # ---------------------------------------------------------------------- export
 
-_FORMULA = re.compile(r"^[=+\-@\t\r]")
+_FORMULA = re.compile(r"^(?:[=+\-@\t\r\n＝＋－＠]|\s+[=+\-@＝＋－＠])")
 
 
 def _cell(value: Any) -> str:

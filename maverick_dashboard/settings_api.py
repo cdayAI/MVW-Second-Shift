@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .auth import caller_principal, require_permission
+from .auth import caller_principal, require_global_permission, require_permission
 
 router = APIRouter(prefix="/api/v1")
 _WARNING_ROUTE = "/settings/agent_keys.expiry_warning_days"
@@ -161,6 +161,7 @@ async def apply_warning_days(request: Request, response: Response, body: Warning
 async def list_settings(request: Request) -> dict:
     """Every section and setting with its value and source (admin)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     from maverick import editable_settings
 
     return await _run(editable_settings.describe)
@@ -170,6 +171,7 @@ async def list_settings(request: Request) -> dict:
 async def change_setting(request: Request, key: str, body: ChangeIn) -> dict:
     """Save a new value for one setting (admin)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     _same_origin(request)
     from maverick import editable_settings
 
@@ -180,6 +182,7 @@ async def change_setting(request: Request, key: str, body: ChangeIn) -> dict:
 async def reset_setting(request: Request, key: str, body: ResetIn) -> dict:
     """Take a saved change away, so the deployment's value applies again (admin)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     _same_origin(request)
     from maverick import editable_settings
 
@@ -201,6 +204,7 @@ class PlatformChangeIn(BaseModel):
 @router.post("/settings/platform-checks/{platform}")
 async def change_platform(request: Request, platform: str, body: PlatformChangeIn) -> dict:
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     _same_origin(request)
     from maverick import editable_settings
 

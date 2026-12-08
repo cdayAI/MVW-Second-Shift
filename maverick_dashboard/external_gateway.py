@@ -682,6 +682,14 @@ def external_openapi(request: Request) -> dict:
     from maverick import external_agents as xa
     if not xa.enabled():
         raise HTTPException(status_code=404, detail="not found")
-    client = request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    client = peer
+    try:
+        from maverick.proxy_auth import proxy_trusts
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded and proxy_trusts(peer):
+            client = forwarded
+    except Exception:
+        pass
     _rate_limit(client, "openapi")
     return {**_OPENAPI, "paths": dict(_OPENAPI["paths"])}

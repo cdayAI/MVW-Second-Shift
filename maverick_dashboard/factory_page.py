@@ -8,6 +8,8 @@ product depends on it.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -192,12 +194,48 @@ async def api_agents(request: Request) -> dict:
     return {"agents": await run_in_threadpool(load)}
 
 
+_DRAFT_WINDOW_SECONDS = 600.0
+_DRAFT_LIMIT_PER_WINDOW = 20
+_DRAFT_HISTORY: dict[str, list[float]] = {}
+_DRAFT_LOCK = threading.Lock()
+
+
+def _check_draft_rate_limit(principal: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _DRAFT_WINDOW_SECONDS
+    with _DRAFT_LOCK:
+        recent = [ts for ts in _DRAFT_HISTORY.get(principal, ()) if ts > cutoff]
+        if len(recent) >= _DRAFT_LIMIT_PER_WINDOW:
+            _DRAFT_HISTORY[principal] = recent
+            raise HTTPException(
+                status_code=429,
+                detail="Too many draft requests in a short time. Wait a few minutes and try again.",
+                headers={"Retry-After": "60"},
+            )
+        recent.append(now)
+        _DRAFT_HISTORY.pop(principal, None)
+        _DRAFT_HISTORY[principal] = recent
+        if len(_DRAFT_HISTORY) > 1024:
+            for key in list(_DRAFT_HISTORY):
+                kept = [ts for ts in _DRAFT_HISTORY[key] if ts > cutoff]
+                if kept:
+                    _DRAFT_HISTORY[key] = kept
+                else:
+                    _DRAFT_HISTORY.pop(key, None)
+            while len(_DRAFT_HISTORY) > 1024:
+                oldest = next(iter(_DRAFT_HISTORY))
+                if oldest == principal and len(_DRAFT_HISTORY) == 1:
+                    break
+                _DRAFT_HISTORY.pop(oldest, None)
+
+
 @router.post("/api/v1/factory/draft")
 
 
 async def api_draft(request: Request, body: DraftIn) -> dict:
     """Ask the model to propose a definition. Nothing is saved."""
     require_permission(request, "operate")
+    _check_draft_rate_limit(_who(request))
     require_installed()
     from maverick.factory import draft, settings
 

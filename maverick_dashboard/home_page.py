@@ -188,10 +188,23 @@ def _drift(section: dict) -> None:
     section.update(lines=_order(items)[:SHOWN], count=total, watching="changes in how agents behave")
 
 
-def _drift_and_models(section: dict) -> None:
+def _can_read_models(request: Request | None) -> bool:
+    if request is None:
+        return True
+    try:
+        from . import auth
+
+        return auth.has_permission(request, "view")
+    except Exception:
+        return False
+
+
+def _drift_and_models(section: dict, request: Request | None = None) -> None:
     """The agent findings, then the findings on the models agents use. A model
     register that cannot be read leaves the agent findings as they are."""
     _drift(section)
+    if not _can_read_models(request):
+        return
     try:
         from maverick import model_register
 
@@ -351,7 +364,8 @@ def build(request: Request) -> dict[str, Any]:
         plan.append(("approvals", "Waiting for your decision", "/approvals", "Open approvals", "approve",
                      lambda s: _approvals(s, request)))
     if _allowed(request, "view"):
-        plan.append(("drift", "Agents behaving differently", _AGENTS_PAGE, "Open outside agents", "view", _drift_and_models))
+        plan.append(("drift", "Agents behaving differently", _AGENTS_PAGE, "Open outside agents", "view",
+                     lambda s: _drift_and_models(s, request)))
         plan.append(("agents", "Agents that are blocked, over budget or paused", _AGENTS_PAGE, "Open outside agents", "view",
                      _blocked_agents))
         plan.append(("platforms", "Found on your platforms", f"{_AGENTS_PAGE}#platform-checks", "Open platform checks", "view",
