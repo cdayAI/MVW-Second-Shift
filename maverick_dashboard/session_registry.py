@@ -364,7 +364,8 @@ def _read_cookie_session(sid: str, principal: str, issued_at: object, address: s
             raise SessionStoreError("The browser session could not be checked. Try signing in again.")
         if not row[12]:
             return False, None
-        if _issued_before_epoch(_epoch(row[13]), issued_at) or row[0] is None:
+        epoch_body = keyed_records.unseal_body(address, row[13])
+        if _issued_before_epoch(_epoch(epoch_body), issued_at) or row[0] is None:
             return True, None
         return True, _active_or_expire(conn, _session_from_row(row))
 

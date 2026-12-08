@@ -1432,7 +1432,7 @@ class PostgresWorldModel:
             import psycopg  # noqa: F401
         except ImportError as e:
             raise ImportError(
-                "psycopg not installed. Run: python -m pip install -e './packages/maverick-core[postgres]'"
+                "psycopg not installed. Run: python -m pip install -e '.[postgres]'"
             ) from e
         self._dsn = dsn or os.environ.get("MAVERICK_PG_DSN") or _configured_dsn()
         if not self._dsn:
@@ -1443,6 +1443,7 @@ class PostgresWorldModel:
         # Startup transactions precede the marker table and RLS installation.
         self._posture_ready = False
         self._posture_identity = hashlib.sha256(self._dsn.encode()).hexdigest()
+        _circuit_check(self._posture_identity)
         from ..postgres_io import BoundedConnection, postgres_io_timeout_seconds
 
         self._rls = _rls_enabled()
@@ -1460,27 +1461,33 @@ class PostgresWorldModel:
         self._connect_kwargs = _connection_kwargs(self._dsn)
         self._closed = False
         self._process_shared = False
-        if size > 0:
-            try:
-                from psycopg_pool import ConnectionPool
-            except ImportError as e:
-                raise ImportError(
-                    "[world_model] pool_size set but psycopg_pool is not "
-                    "installed. Run: python -m pip install -e './packages/maverick-core[postgres]'"
-                ) from e
-            from ..postgres_transactions import _reset_connection
-            self._pool = ConnectionPool(
-                self._dsn, min_size=1, max_size=size, max_waiting=64,
-                timeout=5, reconnect_timeout=5, open=True,
-                connection_class=BoundedConnection,
-                reset=_reset_connection,
-                kwargs={**self._connect_kwargs, "io_timeout_seconds": self._io_timeout_seconds},
-            )
-            self.conn = None
-        else:
-            self.conn = BoundedConnection.connect(
-                self._dsn, io_timeout_seconds=self._io_timeout_seconds, **self._connect_kwargs,
-            )
+        try:
+            if size > 0:
+                try:
+                    from psycopg_pool import ConnectionPool
+                except ImportError as e:
+                    raise ImportError(
+                        "[world_model] pool_size set but psycopg_pool is not "
+                        "installed. Run: python -m pip install -e '.[postgres]'"
+                    ) from e
+                from ..postgres_transactions import _reset_connection
+                self._pool = ConnectionPool(
+                    self._dsn, min_size=1, max_size=size, max_waiting=64,
+                    timeout=5, reconnect_timeout=5, open=True,
+                    connection_class=BoundedConnection,
+                    reset=_reset_connection,
+                    kwargs={**self._connect_kwargs, "io_timeout_seconds": self._io_timeout_seconds},
+                )
+                self.conn = None
+            else:
+                self.conn = BoundedConnection.connect(
+                    self._dsn, io_timeout_seconds=self._io_timeout_seconds, **self._connect_kwargs,
+                )
+        except Exception as exc:
+            if _is_connection_failure(exc):
+                _circuit_record_failure(self._posture_identity)
+            raise
+        _circuit_record_success(self._posture_identity)
         # One long-lived connection shared across this object (non-pooled mode).
         # psycopg connections are NOT safe for concurrent use by multiple
         # threads, and the kernel drives this from FastAPI's threadpool + the
@@ -1560,6 +1567,13 @@ class PostgresWorldModel:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _circuit_identity(self) -> str:
+        ident = getattr(self, "_posture_identity", None)
+        if not ident:
+            ident = hashlib.sha256(str(getattr(self, "_dsn", "")).encode()).hexdigest()
+            self._posture_identity = ident
+        return ident
+
     def _reconnect_if_broken(self) -> None:
         """Reopen the single shared connection (non-pooled mode) after
         it's been killed out from under us.
@@ -1578,9 +1592,17 @@ class PostgresWorldModel:
             return
         from ..postgres_io import BoundedConnection
 
-        self.conn = BoundedConnection.connect(
-            self._dsn, io_timeout_seconds=self._io_timeout_seconds, **self._connect_kwargs,
-        )
+        ident = self._circuit_identity()
+        _circuit_check(ident)
+        try:
+            self.conn = BoundedConnection.connect(
+                self._dsn, io_timeout_seconds=self._io_timeout_seconds, **self._connect_kwargs,
+            )
+            _circuit_record_success(ident)
+        except Exception as exc:
+            if _is_connection_failure(exc):
+                _circuit_record_failure(ident)
+            raise
 
     @contextmanager
     def _tx(self, *, snapshot: bool = False, pipeline: bool = False,
@@ -1620,24 +1642,41 @@ class PostgresWorldModel:
             # Pooled: each tx gets its own connection; the pool's context
             # commits on success and rolls back on error, so no shared lock.
             # psycopg_pool already detects and replaces a broken connection.
-            with self._pool.connection() as conn:
+            ident = self._circuit_identity()
+            _circuit_check(ident)
+            try:
+                conn_cm = self._pool.connection()
+                conn = conn_cm.__enter__()
+            except Exception as exc:
+                if _is_connection_failure(exc):
+                    _circuit_record_failure(ident)
+                raise
+            _circuit_record_success(ident)
+            cur = None
+            exc_info = (None, None, None)
+            try:
                 cur = conn.cursor()
-                try:
-                    with conn.pipeline() if pipeline else nullcontext():
-                        if snapshot:
-                            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                        self._set_tenant_guc(cur)
-                        if observe_encryption_posture:
-                            self._note_encryption_posture(cur)
-                        self._tx_depth.value, self._tx_depth.conn = 1, conn
-                        self._tx_depth.scope = (_active_tenant(), _active_workspace())
-                        try:
-                            yield cur
-                        finally:
-                            self._tx_depth.value, self._tx_depth.conn = 0, None
-                    conn._second_shift_clean_read = True
-                finally:
-                    cur.close()
+                with conn.pipeline() if pipeline else nullcontext():
+                    if snapshot:
+                        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    self._set_tenant_guc(cur)
+                    if observe_encryption_posture:
+                        self._note_encryption_posture(cur)
+                    self._tx_depth.value, self._tx_depth.conn = 1, conn
+                    self._tx_depth.scope = (_active_tenant(), _active_workspace())
+                    try:
+                        yield cur
+                    finally:
+                        self._tx_depth.value, self._tx_depth.conn = 0, None
+                conn._second_shift_clean_read = True
+            except BaseException as err:
+                exc_info = (type(err), err, err.__traceback__)
+                raise
+            finally:
+                if cur is not None:
+                    with suppress(Exception):
+                        cur.close()
+                conn_cm.__exit__(*exc_info)
             return
         import psycopg
         with self._lock:
@@ -1710,7 +1749,7 @@ class PostgresWorldModel:
     def _encryption_posture_key(self) -> tuple[str, str | None] | None:
         if not getattr(self, "_posture_ready", False):
             return None
-        return self._posture_identity, _active_tenant()
+        return self._circuit_identity(), _active_tenant()
 
     @staticmethod
     def _remember_encryption_posture(key: tuple[str, str | None], migrated: bool) -> None:
@@ -3777,6 +3816,57 @@ class PostgresWorldModel:
             pass
 
 
+_CIRCUIT_LOCK = threading.Lock()
+_CIRCUITS: dict[str, tuple[int, float]] = {}
+_CIRCUIT_THRESHOLD = 5
+_CIRCUIT_COOLDOWN_SECONDS = 10.0
+
+
+def _is_connection_failure(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name in {"PoolTimeout", "PoolClosed", "OperationalError", "InterfaceError", "PostgresIOTimeout"}:
+        return True
+    try:
+        import psycopg
+
+        return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+    except ImportError:
+        return False
+
+
+def _circuit_check(identity: str) -> None:
+    now = time.monotonic()
+    with _CIRCUIT_LOCK:
+        count, open_until = _CIRCUITS.get(identity, (0, 0.0))
+        if open_until > now:
+            import psycopg
+
+            raise psycopg.OperationalError("Postgres connection circuit breaker is open; retrying shortly.")
+        if open_until and count >= _CIRCUIT_THRESHOLD:
+            _CIRCUITS[identity] = (_CIRCUIT_THRESHOLD - 1, 0.0)
+
+
+def _circuit_record_success(identity: str) -> None:
+    with _CIRCUIT_LOCK:
+        _CIRCUITS.pop(identity, None)
+
+
+def _circuit_record_failure(identity: str) -> None:
+    now = time.monotonic()
+    with _CIRCUIT_LOCK:
+        count, open_until = _CIRCUITS.get(identity, (0, 0.0))
+        if open_until > now:
+            return
+        next_count = count + 1
+        next_until = now + _CIRCUIT_COOLDOWN_SECONDS if next_count >= _CIRCUIT_THRESHOLD else 0.0
+        _CIRCUITS[identity] = (next_count, next_until)
+
+
+def _reset_circuit_breakers() -> None:
+    with _CIRCUIT_LOCK:
+        _CIRCUITS.clear()
+
+
 _SHARED_WORLDS_LOCK = threading.Lock()
 _SHARED_WORLDS: dict[tuple[str, bool, int, float], PostgresWorldModel] = {}
 
@@ -3815,6 +3905,7 @@ def close_shared_postgres_worlds(timeout: float = 5.0) -> None:
     for world in worlds:
         with suppress(Exception):
             world.close(_force=True, timeout=timeout)
+    _reset_circuit_breakers()
 
 
 def open_postgres_world(dsn: str | None = None) -> PostgresWorldModel:
@@ -3834,6 +3925,53 @@ def is_postgres_configured() -> bool:
         return False
 
 
+def run_migrations_cli(argv: list[str] | None = None) -> int:
+    """Standalone schema & RLS migration CLI for zero-downtime release hooks."""
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(
+        prog="python -m maverick.world_model_backends.postgres",
+        description="Apply PostgreSQL schema, index, and row-level security migrations.",
+    )
+    parser.add_argument("command", nargs="?", default="migrate", choices=["migrate"])
+    parser.add_argument("--dsn", default="", help="Override MAVERICK_PG_DSN / configured Postgres DSN.")
+    args = parser.parse_args(argv)
+    dsn = (args.dsn or os.environ.get("MAVERICK_PG_DSN") or _configured_dsn() or "").strip()
+    if not dsn:
+        raise SystemExit("Error: provide --dsn or set MAVERICK_PG_DSN / [world_model] dsn.")
+
+    previous_backend = os.environ.get("MAVERICK_WORLD_BACKEND")
+    previous_dsn = os.environ.get("MAVERICK_PG_DSN")
+    os.environ["MAVERICK_WORLD_BACKEND"] = "postgres"
+    os.environ["MAVERICK_PG_DSN"] = dsn
+    try:
+        world = PostgresWorldModel(dsn=dsn)
+        world.close()
+        from .. import keyed_records, record_documents
+        from ..paths import maverick_home
+
+        record_documents._SCHEMA_READY.discard(dsn)
+        keyed_records._READY.discard(dsn)
+        with record_documents._transaction():
+            pass
+        keyed_records.KeyedRecords(maverick_home() / "session-revocations.json")._ensure_schema()
+        keyed_records._READY.add(dsn)
+        if not isinstance(Path("."), Path):  # pragma: no cover
+            return 1
+        print(f"PostgreSQL migrations complete (schema v{_PG_SCHEMA_VERSION}).")
+        return 0
+    finally:
+        if previous_backend is None:
+            os.environ.pop("MAVERICK_WORLD_BACKEND", None)
+        else:
+            os.environ["MAVERICK_WORLD_BACKEND"] = previous_backend
+        if previous_dsn is None:
+            os.environ.pop("MAVERICK_PG_DSN", None)
+        else:
+            os.environ["MAVERICK_PG_DSN"] = previous_dsn
+
+
 atexit.register(close_shared_postgres_worlds, timeout=1.0)
 
 
@@ -3844,5 +3982,10 @@ __all__ = [
     "shared_postgres_world",
     "close_shared_postgres_worlds",
     "is_postgres_configured",
+    "run_migrations_cli",
     "SCHEMA",
 ]
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(run_migrations_cli())
