@@ -630,7 +630,7 @@ def test_azure_verify_refused_by_the_vault_refuses_the_envelope(error, expected)
 def test_azure_missing_sdk_gives_the_install_hint(monkeypatch):
     monkeypatch.setitem(sys.modules, "azure.keyvault.keys.crypto", None)
     kek = kms_backends.AzureKeyVaultKEK(key_id=_AZ_V1_ID)  # no fake: the real SDK path
-    with pytest.raises(EncryptionUnavailable, match=r"maverick-core\[azure-kms\]"):
+    with pytest.raises(EncryptionUnavailable, match=r"\.\[azure\]"):
         kek.wrap(b"\x42" * 32, context=b"c")
 
 

@@ -1,4 +1,4 @@
-"""Indexed PostgreSQL identity records preserve sign-in behavior at MVW size."""
+"""Indexed PostgreSQL identity records preserve sign-in behavior at 20,000-seat enterprise scale."""
 from __future__ import annotations
 
 import json

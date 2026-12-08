@@ -827,3 +827,239 @@ def test_azure_bicep_ci_and_benchmark_contracts():
         assert needle in ci_yml
     assert (root / ".gitleaks.toml").is_file()
     assert (root / ".checkov.yaml").is_file()
+
+
+def test_pass4_supply_chain_requirements_lock_and_dockerfile():
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    lock_text = (root / "deploy/azure/requirements.lock").read_text(encoding="utf-8")
+    raw_lines = [
+        line.rstrip()
+        for line in lock_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert raw_lines
+    pinned: dict[str, list[str]] = {}
+    current_pkg: str | None = None
+    for line in raw_lines:
+        clean = line[:-1].strip() if line.endswith("\\") else line.strip()
+        if clean.startswith("--hash="):
+            assert current_pkg is not None
+            assert re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", clean), clean
+            pinned[current_pkg].append(clean)
+        else:
+            assert "==" in clean and not clean.startswith("-"), clean
+            current_pkg = clean.split("==", 1)[0].lower()
+            pinned[current_pkg] = []
+    for pkg in ("setuptools", "psycopg", "azure-identity", "azure-keyvault-keys", "cryptography", "fastapi", "uvicorn"):
+        assert pkg in pinned and pinned[pkg], f"missing hashed pin for {pkg}"
+
+    dockerfile = (root / "deploy/azure/Dockerfile").read_text(encoding="utf-8")
+    assert "COPY deploy/azure/requirements.lock ./requirements.lock" in dockerfile
+    assert "pip install --no-cache-dir --require-hashes -r requirements.lock" in dockerfile
+    assert "pip install --no-cache-dir --no-build-isolation --no-deps './runtime' '.'" in dockerfile
+
+
+def test_pass4_wrapped_audit_signing_key_roundtrip_and_bicep(tmp_path, monkeypatch, capsys):
+    import json
+
+    from maverick import kms_backends
+    from maverick.audit import signing
+
+    root = Path(__file__).resolve().parents[2]
+    app_bicep = (root / "deploy/azure/app.bicep").read_text(encoding="utf-8")
+    assert "param useKmsWrappedAuditKey bool = false" in app_bicep
+    assert "SECOND_SHIFT_AUDIT_SIGNING_KEY_WRAPPED: 'audit-signing-key-wrapped'" in app_bicep
+    assert "param dashboardWorkers int = 4" in app_bicep
+    assert "SECOND_SHIFT_PG_POOL_SIZE: '8'" in app_bicep
+    assert "resources: { cpu: json('4.0'), memory: '8Gi' }" in app_bicep
+
+    class _FakeKEK:
+        def __init__(self):
+            self.seen_contexts: list[bytes | None] = []
+
+        def wrap(self, dek: bytes, *, context: bytes | None = None) -> bytes:
+            self.seen_contexts.append(context)
+            return b"WRAPPED:" + bytes(b ^ 0xA5 for b in dek)
+
+        def unwrap(self, wrapped: bytes, *, context: bytes | None = None) -> bytes:
+            self.seen_contexts.append(context)
+            assert wrapped.startswith(b"WRAPPED:")
+            return bytes(b ^ 0xA5 for b in wrapped[len(b"WRAPPED:") :])
+
+    fake_kek = _FakeKEK()
+    monkeypatch.setenv("MAVERICK_HOME", str(tmp_path))
+    monkeypatch.setattr(signing, "KEY_DIR", tmp_path / "audit" / "keys")
+    wrapped_b64, pub_hex, key_id = signing.wrap_signing_key_for_kms(kek=fake_kek)
+    assert len(pub_hex) == 64 and len(key_id) == 16
+    assert fake_kek.seen_contexts == [b"maverick-audit-signing"]
+    assert not list(tmp_path.rglob("*.key"))
+
+    monkeypatch.delenv("MAVERICK_AUDIT_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("MAVERICK_AUDIT_SIGNING_KEY_WRAPPED", raising=False)
+    monkeypatch.setenv("SECOND_SHIFT_AUDIT_SIGNING_KEY_WRAPPED", wrapped_b64)
+    monkeypatch.setattr(kms_backends, "build_cloud_kms", lambda provider, **kw: fake_kek)
+    signing._reset_injected_keypair_cache()
+    unwrapped = signing._kms_wrapped_keypair()
+    assert unwrapped is not None
+    _priv, pub_bytes, unwrapped_id = unwrapped
+    assert pub_bytes.hex() == pub_hex
+    assert unwrapped_id == key_id
+    assert fake_kek.seen_contexts == [b"maverick-audit-signing", b"maverick-audit-signing"]
+
+    capsys.readouterr()
+    assert signing.main(["wrap-key", "--provider", "azure"]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert set(cli_payload) == {"key_id", "public_key_hex", "wrapped_key_base64"}
+    assert len(cli_payload["public_key_hex"]) == 64
+    assert not list(tmp_path.rglob("*.key"))
+
+
+def test_pass4_enterprise_disables_legacy_signatures_by_default(tmp_path, monkeypatch):
+    from maverick import config
+
+    monkeypatch.setenv("MAVERICK_HOME", str(tmp_path))
+    monkeypatch.delenv("MAVERICK_CONFIG_OVERLAY", raising=False)
+    config.reset_config_cache()
+
+    monkeypatch.setenv("MAVERICK_ENTERPRISE", "0")
+    config.reset_config_cache()
+    assert config.get_external_agents()["allow_legacy_signatures"] is True
+
+    monkeypatch.setenv("MAVERICK_ENTERPRISE", "1")
+    config.reset_config_cache()
+    assert config.get_external_agents()["allow_legacy_signatures"] is False
+
+    (tmp_path / "config.toml").write_text("[external_agents]\nallow_legacy_signatures = true\n", encoding="utf-8")
+    config.reset_config_cache()
+    assert config.get_external_agents()["allow_legacy_signatures"] is True
+
+
+def test_pass4_cloud_kms_timeouts_and_hygiene(monkeypatch):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from maverick import kms_backends
+    from maverick.crypto_at_rest import EncryptionUnavailable
+
+    # AWS client sets botocore connect/read timeout
+    aws_calls: list[tuple[str, dict]] = []
+
+    class _FakeBotoConfig:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    fake_boto3 = types.ModuleType("boto3")
+    fake_boto3.client = lambda svc, **kw: aws_calls.append((svc, kw)) or SimpleNamespace(
+        encrypt=lambda **k: {"CiphertextBlob": b"ct"},
+        decrypt=lambda **k: {"Plaintext": b"pt"},
+    )
+    fake_botocore = types.ModuleType("botocore")
+    fake_botocore_cfg = types.ModuleType("botocore.config")
+    fake_botocore_cfg.Config = _FakeBotoConfig
+    fake_botocore.config = fake_botocore_cfg
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    monkeypatch.setitem(sys.modules, "botocore", fake_botocore)
+    monkeypatch.setitem(sys.modules, "botocore.config", fake_botocore_cfg)
+    aws = kms_backends.AwsKmsKEK(key_id="k", region="us-east-1")
+    assert aws.wrap(b"1234", context=b"c").endswith(b"ct")
+    assert aws_calls[0][1]["config"].kw["connect_timeout"] == 5
+    assert aws_calls[0][1]["config"].kw["read_timeout"] == 10
+
+    # GCP client adds timeout=10.0 on default SDK client, omits on injected mock client
+    gcp_calls: list[dict] = []
+
+    class _FakeGcpClient:
+        def encrypt(self, **kw):
+            gcp_calls.append(kw)
+            return SimpleNamespace(ciphertext=b"gcp-ct")
+
+        def decrypt(self, **kw):
+            gcp_calls.append(kw)
+            return SimpleNamespace(plaintext=b"gcp-pt")
+
+    fake_google = types.ModuleType("google")
+    fake_google_cloud = types.ModuleType("google.cloud")
+    fake_gcp_kms = types.ModuleType("google.cloud.kms")
+    fake_gcp_kms.KeyManagementServiceClient = _FakeGcpClient
+    fake_google_cloud.kms = fake_gcp_kms
+    fake_google.cloud = fake_google_cloud
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_google_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.kms", fake_gcp_kms)
+    gcp_default = kms_backends.GcpKmsKEK(key_id="projects/p/locations/l/keyRings/r/cryptoKeys/k")
+    wrapped_gcp = gcp_default.wrap(b"abc", context=b"c")
+    assert gcp_default.unwrap(wrapped_gcp, context=b"c") == b"gcp-pt"
+    assert [c.get("timeout") for c in gcp_calls] == [10.0, 10.0]
+
+    gcp_injected_calls: list[dict] = []
+
+    class _InjectedGcp:
+        def encrypt(self, **kw):
+            gcp_injected_calls.append(kw)
+            return SimpleNamespace(ciphertext=b"inj-ct")
+
+        def decrypt(self, **kw):
+            gcp_injected_calls.append(kw)
+            return SimpleNamespace(plaintext=b"inj-pt")
+
+    gcp_inj = kms_backends.GcpKmsKEK(key_id="k", client=_InjectedGcp())
+    assert gcp_inj.wrap(b"abc") == b"MVKKMS-GCP1\ninj-ct"
+    assert "timeout" not in gcp_injected_calls[0]
+
+    # Azure CryptographyClient sets connection_timeout=5, read_timeout=10; missing hint mentions .[azure]
+    az_calls: list[dict] = []
+
+    class _FakeCred:
+        pass
+
+    class _FakeCryptoClient:
+        def __init__(self, kid, cred, **kw):
+            az_calls.append({"kid": kid, **kw})
+
+    fake_az = types.ModuleType("azure")
+    fake_az_id = types.ModuleType("azure.identity")
+    fake_az_id.DefaultAzureCredential = _FakeCred
+    fake_az_kv = types.ModuleType("azure.keyvault")
+    fake_az_keys = types.ModuleType("azure.keyvault.keys")
+    fake_az_crypto = types.ModuleType("azure.keyvault.keys.crypto")
+    fake_az_crypto.CryptographyClient = _FakeCryptoClient
+    fake_az_keys.crypto = fake_az_crypto
+    fake_az_kv.keys = fake_az_keys
+    fake_az.identity = fake_az_id
+    fake_az.keyvault = fake_az_kv
+    monkeypatch.setitem(sys.modules, "azure", fake_az)
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_az_id)
+    monkeypatch.setitem(sys.modules, "azure.keyvault", fake_az_kv)
+    monkeypatch.setitem(sys.modules, "azure.keyvault.keys", fake_az_keys)
+    monkeypatch.setitem(sys.modules, "azure.keyvault.keys.crypto", fake_az_crypto)
+    az = kms_backends.AzureKeyVaultKEK(key_id="https://v.vault.azure.net/keys/k")
+    az._crypto("https://v.vault.azure.net/keys/k")
+    assert az_calls == [{"kid": "https://v.vault.azure.net/keys/k", "connection_timeout": 5, "read_timeout": 10}]
+
+    monkeypatch.setitem(sys.modules, "azure.keyvault.keys.crypto", None)
+    az_missing = kms_backends.AzureKeyVaultKEK(key_id="https://v.vault.azure.net/keys/k")
+    with pytest.raises(EncryptionUnavailable, match=r"\.\[azure\]"):
+        az_missing._crypto("https://v.vault.azure.net/keys/k")
+
+    # Hygiene and multi-replica HA doc linkage
+    root = Path(__file__).resolve().parents[2]
+    ha_doc = root / "docs/architecture/multi-replica-ha.md"
+    assert ha_doc.is_file()
+    assert "architecture/multi-replica-ha.md" in (root / "docs/deploy-azure.md").read_text(encoding="utf-8")
+    assert "multi-replica-ha.md" in (root / "docs/runbooks/disaster-recovery.md").read_text(encoding="utf-8")
+    assert "audit-signing-key-wrapped" in (root / "docs/runbooks/key-rotation.md").read_text(encoding="utf-8")
+    for path in (
+        root / "handoff/codex-round-3.md",
+        root / "handoff/codex-round-4.md",
+        root / "handoff/codex-round-5.md",
+        root / "tools/demo_seed.py",
+        root / "docs/deploy-azure.md",
+        root / "tests/new/test_keyed_signin_records.py",
+        ha_doc,
+    ):
+        text = path.read_text(encoding="utf-8").lower()
+        for forbidden in ("westin", "kaanapali", "chris.day", "marriott", "christopher day"):
+            assert forbidden not in text, f"{forbidden!r} found in {path}"
