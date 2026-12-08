@@ -4,6 +4,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
 
 COPY pyproject.toml .
+COPY deploy/azure/requirements.lock ./requirements.lock
 COPY maverick ./maverick
 COPY maverick_dashboard ./maverick_dashboard
 COPY runtime/pyproject.toml runtime/README.md ./runtime/
@@ -11,7 +12,8 @@ COPY runtime/second_shift_runtime ./runtime/second_shift_runtime
 RUN --mount=type=secret,id=pip_ca \
     if [ -f /run/secrets/pip_ca ]; then export PIP_CERT=/run/secrets/pip_ca; fi \
     && python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir './runtime[office]' '.[postgres,azure]' \
+    && /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.lock \
+    && /opt/venv/bin/pip install --no-cache-dir --no-build-isolation --no-deps './runtime' '.' \
     && /opt/venv/bin/pip uninstall -y pip wheel setuptools 2>/dev/null || true \
     && find /opt/venv -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
 
