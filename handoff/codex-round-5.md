@@ -1,7 +1,7 @@
 # Work for Codex on Second Shift, round 5: bringing in an agent
 
-Follow "Working without Claude" in `handoff/codex-round-3.md`. One pull request per job. Chris
-asked for this: "There needs to be an easy way for the user to bring in an agent."
+Follow "Working without Claude" in `handoff/codex-round-3.md`. One pull request per job. The project
+maintainer asked for this: "There needs to be an easy way for the user to bring in an agent."
 
 ## 1. A guided "Add an agent" flow
 
@@ -38,7 +38,7 @@ refusing without the admin permission, nothing added before the last step). Upda
 
 ## 2. Setting up platform checks, one platform at a time
 
-Branch `codex/platform-setup`. Chris: "this needs to be easier", about the Platform checks part of
+Branch `codex/platform-setup`. The project maintainer noted: "this needs to be easier", about the Platform checks part of
 the Settings page. Today it is a long list of separate fields, each with its own Save button,
 asking for the names of environment variables ("variable for the tenant id", "variable for the
 client id") and pointing to the deployment's file for addresses. Replace that section with one

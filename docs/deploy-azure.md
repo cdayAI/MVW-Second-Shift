@@ -15,7 +15,7 @@ The replica has 4 vCPU and 8 GiB, a supported
 The kit sets eight connections per database pool per worker
 (`SECOND_SHIFT_PG_POOL_SIZE`). Governed records such as the model register,
 assessments and the agent factory share the named-record pool.
-See the [MVW timings](mvw-performance.md) for the measured workload.
+See the [20,000-seat enterprise timings](mvw-performance.md) for the measured workload.
 The four workers together admit up to
 32 agent requests and four requests that need a body to verify the sender.
 The limits apply across the replica. One worker runs the scheduled jobs and
@@ -67,7 +67,9 @@ See the operational runbooks under `docs/runbooks/` for
 [key rotation](runbooks/key-rotation.md),
 [disaster recovery](runbooks/disaster-recovery.md),
 [incident response](runbooks/incident-response.md), and
-[data retention and privacy](runbooks/data-retention-and-privacy.md).
+[data retention and privacy](runbooks/data-retention-and-privacy.md), and see the
+[Multi-Replica HA Architecture Blueprint](architecture/multi-replica-ha.md) for
+the phased path to `minReplicas >= 2`.
 
 From the repository root in Bash, choose a lowercase app prefix (2–18 letters,
 digits and single hyphens, starting with a letter and ending in a letter or
@@ -151,6 +153,19 @@ for name in oidc-session-secret audit-signing-key; do
   random_secret "$name" || break
 done
 create_deployment_key
+```
+
+To avoid storing a raw Ed25519 private key in `audit-signing-key` (Azure Key
+Vault HSMs support RSA and EC signing rather than native Ed25519), you can
+generate and wrap the Ed25519 signing key under the vault's RSA-HSM KEK
+(`second-shift-encryption`), store `wrapped_key_base64` in
+`audit-signing-key-wrapped`, and deploy `app.bicep` with
+`useKmsWrappedAuditKey=true`:
+
+```bash
+python3 -m maverick.audit.signing wrap-key \
+  --provider azure \
+  --key-id "https://${vault}.vault.azure.net/keys/second-shift-encryption"
 ```
 
 On an existing installation, keep the existing deployment encryption key.
@@ -306,7 +321,8 @@ retry the deployment if Key Vault or registry access is denied.
 For production, record the Key Vault version IDs in an app parameter file as
 the `secretVersions` map (keys are vault secret names). Pin the matching
 `deployment-encryption-key` and `deployment-encryption-key-digest` versions
-and the `audit-signing-key` version. Versionless
+and the `audit-signing-key` (or `audit-signing-key-wrapped` when
+`useKmsWrappedAuditKey=true`) version. Versionless
 references may cause Container Apps to restart the running revision
 automatically after a rotation. Keep previous versions needed for recovery.
 
@@ -320,6 +336,8 @@ az deployment group create -g "$rg" -n second-shift-app \
 #   enableFrontDoor=true logAnalyticsWorkspaceId="$log_ws_id"
 # to app.bicep and locking infra.bicep NSG inbound with
 #   httpsInboundSourcePrefix=AzureFrontDoor.Backend.
+# Optional: pass useKmsWrappedAuditKey=true to load audit-signing-key-wrapped
+# instead of raw audit-signing-key.
 curl --fail "$origin/livez"
 curl --fail "$origin/readyz"
 ```

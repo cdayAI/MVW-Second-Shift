@@ -104,7 +104,7 @@ Branch `codex/locked-settings`. In the Azure kit's settings overlay (the file
 `SECOND_SHIFT_CONFIG_OVERLAY` points at) and with the deployment-lock mechanism the Settings page
 already honours (`[settings] locked = [...]` or the environment variables; read
 `maverick/editable_settings.py` and `docs/defaults.md`), lock these, which Claude recommended and
-Chris may change:
+the project maintainer may change:
 
 - a second person must approve every waiting request (`[approval] separate_approver = "always"`);
 - when the Copilot Studio gate cannot decide, it refuses (its `on_error` setting: refuse, not allow);
@@ -115,10 +115,10 @@ Chris may change:
 Tests: each locked setting cannot be changed from the Settings page or its API and the page says
 it is set by the deployment. Document the list in `docs/deploy-azure.md`.
 
-## 8. First real deployment (when Chris has an Azure test subscription)
+## 8. First real deployment (when an Azure test subscription is available)
 
-Do not start until Chris says the subscription and tenant exist. Then follow
-`docs/deploy-azure.md` step by step with Chris, run `deploy/azure/check-deployment.sh`, and fix
+Do not start until the subscription and tenant exist. Then follow
+`docs/deploy-azure.md` step by step with the project maintainer, run `deploy/azure/check-deployment.sh`, and fix
 the guide wherever reality differs. Keep a short log in `handoff/first-deployment.md` of what
 failed and what was changed.
 
@@ -158,8 +158,8 @@ that changes network access, identities or Key Vault access, and anything about 
    record lives (a file or the database).
 7. Every Microsoft, Azure, ServiceNow or Workday fact gets a documentation link beside it, and
    the pull request says what was not confirmed. Do not guess.
-8. Commits are authored as Chris (`Christopher Day
-   <131784708+cdayAI@users.noreply.github.com>`), with no AI attribution or co-author lines.
+8. Commits are authored under the repository maintainer's configured git identity, with no AI
+   attribution or co-author lines.
 9. Local Postgres for the second suite: a PostgreSQL 16 login that may create databases in
    `MAVERICK_PG_DSN`. If Postgres was stopped (connection refused everywhere), start it again;
    that is not a test failure.

@@ -1,15 +1,15 @@
-# Work for Codex on Second Shift, round 4: sized for MVW
+# Work for Codex on Second Shift, round 4: sized for 20,000-seat enterprise scale
 
 Follow "Working without Claude" in `handoff/codex-round-3.md` (merging, the review queue, the
 rules). Finish round 3 job 7 (locked settings) before starting here. One pull request per job,
 in this order.
 
-**MVW's size:** about 20,000 workers, of whom about 2,000 are knowledge workers. Everyone may sign
+**Enterprise target size:** about 20,000 workers, of whom about 2,000 are knowledge workers. Everyone may sign
 in; the 2,000 knowledge workers use Second Shift regularly and are the people who would run the
 Ekko recorder. At most 500 people use it at the same time. It stays one copy of the app (one
 Container App replica) for everyone.
 
-**Speed targets (Chris: "we need to speed that up dramatically").** These are the pass/fail line
+**Speed targets (the project maintainer: "we need to speed that up dramatically").** These are the pass/fail line
 for this round, measured with the CPU and memory the Azure kit sets:
 
 - one person alone: every page and every agent call answers in under 200 ms;
@@ -71,7 +71,7 @@ both modes; tests in both modes. Add to the review queue.
 Branch `codex/per-person-records`. The account names (`account_profiles.py`), sign-in subjects
 (`subject_directory.py`), Teams links (`teams_identity.py`) and signed-out sessions
 (`session_revocation.py`) are each one document rewritten whole on every change, under one lock.
-At MVW's size that is a multi-megabyte rewrite per sign-in, and two limits may be reached:
+At 20,000-seat enterprise scale that is a multi-megabyte rewrite per sign-in, and two limits may be reached:
 the subject directory refuses above 4 MiB (`_MAX_STORE_CHARS`), and Teams links stop at 5,000
 (`MAX_LINKS`). First measure the size per person and say at how many people each limit is hit.
 Then, with PostgreSQL, keep one row per person (a keyed companion to `maverick.record_documents`:
@@ -79,9 +79,9 @@ same file/PostgreSQL split, same fail-closed rules, same encryption where the fi
 and size the limits for at least 50,000 people. Test with 25,000 synthetic people: a sign-in costs
 the same with 25,000 people as with 25. Add to the review queue.
 
-## 5. Load check at MVW's size (PR #19)
+## 5. Load check at 20,000-seat enterprise scale (PR #19)
 
-Branch `codex/load-check-mvw`. Extend `tools/load_check.py` with Ekko recorders handing over
+Branch `codex/load-check-20k`. Extend `tools/load_check.py` with Ekko recorders handing over
 (read `docs/ekko.md` for how often a recorder hands over) and with 20,000 people already present
 in the per-person records. Add a steady mode (people active over minutes, each opening a page about every 30 seconds)
 beside the existing burst mode. Run it after jobs 1–4, with the CPU and memory the kit now sets,

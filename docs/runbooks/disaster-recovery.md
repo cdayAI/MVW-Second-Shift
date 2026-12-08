@@ -11,6 +11,8 @@ This runbook documents RPO/RTO targets and step-by-step recovery procedures for 
 | Azure Key Vault (`vault.bicep`) | Purge protection enabled + 90-day soft delete | 0 (keys/secrets protected) | < 15 minutes |
 | Container App (`app.bicep`) | Zone-redundant environment + immutable digest-pinned ACR image | 0 (stateless image) | < 5 minutes |
 
+For the phased plan to migrate remaining Azure Files/local coordination state into PostgreSQL and unlock `minReplicas >= 2`, see the [Multi-Replica HA Architecture Blueprint](../architecture/multi-replica-ha.md).
+
 ## 1. Zone Outage (Automatic)
 - PostgreSQL `ZoneRedundant` HA automatically fails over to the standby zone without changing the private DNS hostname.
 - The Container Apps environment restarts the single replica in a healthy zone and reconnects to PostgreSQL and Azure Files (`Standard_ZRS`).

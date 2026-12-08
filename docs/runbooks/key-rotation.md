@@ -10,7 +10,7 @@ This runbook covers rotating every cryptographic key and external credential use
 | `oidc-client-secret` | Entra App Registration + Key Vault | Every 180 days (`register_entra.py --rotate-secret`) | Restart revision after updating Key Vault version |
 | `oidc-session-secret` | Key Vault | Every 90–180 days | Invalidates active browser sessions (users re-authenticate via Entra) |
 | `postgres-dsn` (service password) | PostgreSQL role + Key Vault | Every 90–180 days | Brief reconnect on revision restart |
-| `audit-signing-key` | Key Vault | Annually or on suspected compromise | New day files sign with new key; retain previous public key/chain for historical verification |
+| `audit-signing-key` / `audit-signing-key-wrapped` | Key Vault | Annually or on suspected compromise | Use `useKmsWrappedAuditKey=true` to wrap the Ed25519 signing key under Key Vault RSA-HSM `second-shift-encryption` (Azure Key Vault supports RSA/EC signing, not native Ed25519); retain retired public keys for historical verification |
 | `deployment-encryption-key` | Key Vault | Only via controlled keyring rotation | **Never overwrite in place** without keeping the prior key in `at_rest.d/` until all ciphertexts (including `SECOND_SHIFT_ENCRYPT_RECORDS=1` bodies) are re-encrypted |
 | `teams-bot-secret` | Entra Bot Registration + Key Vault | Every 180 days | Restart revision after updating Key Vault version |
 | `dashboard-token` (if enabled) | Key Vault | Disable when not needed; rotate immediately after break-glass use | Immediately revokes prior static bearer on revision restart |
@@ -59,3 +59,17 @@ If `enableBreakGlassToken=true` was enabled during an IdP outage:
 1. Re-deploy `deploy/azure/app.bicep` with `enableBreakGlassToken=false` once Entra OIDC is restored.
 2. Disable or delete the prior `dashboard-token` Key Vault secret version.
 3. Review the audit trail for every request logged under the break-glass principal.
+
+## 6. Rotate KMS-Wrapped Ed25519 Audit Signing Key (`audit-signing-key-wrapped`)
+
+Azure Key Vault supports RSA and EC HSM keys rather than native Ed25519 keys, so Second Shift wraps the Ed25519 audit signing key under your Key Vault RSA-HSM KEK (`second-shift-encryption`) and unwraps it only in process memory at startup:
+
+1. Generate and KMS-wrap a fresh Ed25519 signing key without writing private key material to disk:
+   ```bash
+   python3 -m maverick.audit.signing wrap-key \
+     --provider azure \
+     --key-id "https://${vault}.vault.azure.net/keys/second-shift-encryption"
+   ```
+2. Record the output `public_key_hex` and store `wrapped_key_base64` in Key Vault secret `audit-signing-key-wrapped` (via stdin, never CLI arguments).
+3. Retain previous public keys in `MAVERICK_AUDIT_TRUSTED_PUBLIC_KEYS` so historical audit segments remain verifiable.
+4. Deploy `deploy/azure/app.bicep` with `useKmsWrappedAuditKey=true` and pinned `secretVersions['audit-signing-key-wrapped']`.
