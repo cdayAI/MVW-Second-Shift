@@ -54,6 +54,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from ..file_lock import (
     atomic_read_bytes,
@@ -504,6 +505,7 @@ def _save_keypair(priv: bytes, pub: bytes, key_id: str) -> Path:
 
 
 _KMS_WRAPPED_KEY_ENV = "MAVERICK_AUDIT_SIGNING_KEY_WRAPPED"
+_KMS_WRAPPED_KEY_ALT_ENV = "SECOND_SHIFT_AUDIT_SIGNING_KEY_WRAPPED"
 
 # One-time guard so the co-located-key custody warning (emitted when
 # _load_or_create_keypair generates a local private key) fires once per process
@@ -544,13 +546,13 @@ def require_offhost_signing() -> bool:
 def _kms_wrapped_keypair() -> tuple[bytes, bytes, str] | None:
     """Source the signing key from a KMS-wrapped blob, unwrapped into memory.
 
-    ``MAVERICK_AUDIT_SIGNING_KEY_WRAPPED`` (hex/base64 of a KMS-wrapped 32-byte
-    Ed25519 private key) + a configured cloud KMS (``[kms]`` AWS / GCP / Azure /
-    Vault) keeps the stored private key wrapped and unwraps it into process
-    memory at startup -- never written to local disk. If the env var is set but
-    malformed or fails to unwrap, fail closed rather than silently falling back
-    to a local disk key."""
-    raw = os.environ.get(_KMS_WRAPPED_KEY_ENV)
+    ``MAVERICK_AUDIT_SIGNING_KEY_WRAPPED`` / ``SECOND_SHIFT_AUDIT_SIGNING_KEY_WRAPPED``
+    (hex/base64 of a KMS-wrapped 32-byte Ed25519 private key) + a configured
+    cloud KMS (``[kms]`` AWS / GCP / Azure / Vault) keeps the stored private key
+    wrapped and unwraps it into process memory at startup -- never written to
+    local disk. If the env var is set but malformed or fails to unwrap, fail
+    closed rather than silently falling back to a local disk key."""
+    raw = os.environ.get(_KMS_WRAPPED_KEY_ENV) or os.environ.get(_KMS_WRAPPED_KEY_ALT_ENV)
     if not raw or not _have_crypto():
         return None
     import base64
@@ -648,7 +650,11 @@ def _load_or_create_keypair_unlocked() -> tuple[bytes, bytes, str]:
         _provision_injected_pubkey(pub, key_id)
         return priv, pub, key_id
 
-    if require_offhost_signing() or os.environ.get(_KMS_WRAPPED_KEY_ENV):
+    if (
+        require_offhost_signing()
+        or os.environ.get(_KMS_WRAPPED_KEY_ENV)
+        or os.environ.get(_KMS_WRAPPED_KEY_ALT_ENV)
+    ):
         raise OffHostSigningRequiredError(
             "off-host audit signing is required (enterprise mode / [audit] "
             "require_offhost_key) but no off-host key is configured. Set "
@@ -1607,12 +1613,88 @@ def ensure_anchors(audit_dir: Path) -> int:
     return written
 
 
+def wrap_signing_key_for_kms(
+    priv_bytes: bytes | None = None,
+    *,
+    provider: str | None = None,
+    key_id: str | None = None,
+    kek: Any | None = None,
+) -> tuple[str, str, str]:
+    """Generate (or accept) a 32-byte Ed25519 key and wrap it via cloud KMS.
+
+    Returns ``(wrapped_key_base64, public_key_hex, key_id)`` without touching
+    local disk or returning plaintext private key bytes.
+    """
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    if priv_bytes is None:
+        priv = ed25519.Ed25519PrivateKey.generate()
+        raw_priv = priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    else:
+        if not isinstance(priv_bytes, (bytes, bytearray)) or len(priv_bytes) != 32:
+            raise ValueError("audit Ed25519 private key must be exactly 32 raw bytes")
+        raw_priv = bytes(priv_bytes)
+        priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw_priv)
+
+    pub_bytes = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    key_fingerprint = hashlib.sha256(pub_bytes).hexdigest()[:16]
+    if kek is None:
+        from ..config import load_config
+        from ..kms_backends import build_cloud_kms
+
+        resolved_provider = (provider or "").strip() or str(
+            ((load_config() or {}).get("kms") or {}).get("provider") or ""
+        ).strip()
+        kek = build_cloud_kms(resolved_provider, key_id=key_id)
+    wrapped = kek.wrap(raw_priv, context=b"maverick-audit-signing")
+    return base64.b64encode(wrapped).decode("ascii"), pub_bytes.hex(), key_fingerprint
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for audit signing helpers (``python -m maverick.audit.signing``)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Second Shift audit signing helpers")
+    sub = parser.add_subparsers(dest="command", required=True)
+    wrap_cmd = sub.add_parser("wrap-key", help="Generate and KMS-wrap a fresh Ed25519 signing key")
+    wrap_cmd.add_argument("--provider", default=None, help="Cloud KMS provider (aws, gcp, vault, azure)")
+    wrap_cmd.add_argument("--key-id", default=None, help="Cloud KMS key ID or Key Vault key URL")
+    args = parser.parse_args(argv)
+    if args.command == "wrap-key":
+        wrapped_b64, pub_hex, key_fingerprint = wrap_signing_key_for_kms(
+            provider=args.provider,
+            key_id=args.key_id,
+        )
+        print(json.dumps({
+            "key_id": key_fingerprint,
+            "public_key_hex": pub_hex,
+            "wrapped_key_base64": wrapped_b64,
+        }, sort_keys=True))
+        return 0
+    return 1
+
+
 __all__ = [
     "AuditSigner",
     "sign_detached_digest",
     "trusted_audit_public_keys",
     "verify_chain",
     "verify_ed25519",
+    "wrap_signing_key_for_kms",
     "ChainBreak",
     "KEY_DIR",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -23,6 +23,8 @@ param enableTeams bool = false
 param teamsBotAppId string = ''
 @description('Mount an optional static break-glass dashboard token from Key Vault. Leave false for pure Entra OIDC.')
 param enableBreakGlassToken bool = false
+@description('Store an HSM-wrapped Ed25519 audit signing key in Key Vault secret audit-signing-key-wrapped instead of a raw private key.')
+param useKmsWrappedAuditKey bool = false
 @description('Restrict Container Apps ingress to the virtual network instead of exposing a public endpoint.')
 param internalIngress bool = false
 @description('Optional Container Apps IP security restriction rules.')
@@ -46,13 +48,13 @@ var vaultUri = vault.properties.vaultUri
 var storageName = 'second-shift-data'
 var teamsVaultReferences = enableTeams ? { SECOND_SHIFT_TEAMS_BOT_SECRET: 'teams-bot-secret' } : {}
 var breakGlassReferences = enableBreakGlassToken ? { SECOND_SHIFT_DASHBOARD_TOKEN: 'dashboard-token' } : {}
-var references = union(platformVaultReferences, teamsVaultReferences, breakGlassReferences, {
+var auditKeyReferences = useKmsWrappedAuditKey ? { SECOND_SHIFT_AUDIT_SIGNING_KEY_WRAPPED: 'audit-signing-key-wrapped' } : { SECOND_SHIFT_AUDIT_SIGNING_KEY: 'audit-signing-key' }
+var references = union(platformVaultReferences, teamsVaultReferences, breakGlassReferences, auditKeyReferences, {
   SECOND_SHIFT_PG_DSN: 'postgres-dsn'
   SECOND_SHIFT_OIDC_CLIENT_SECRET: 'oidc-client-secret'
   SECOND_SHIFT_OIDC_SESSION_SECRET: 'oidc-session-secret'
   SECOND_SHIFT_ENCRYPTION_KEY: 'deployment-encryption-key'
   SECOND_SHIFT_ENCRYPTION_KEY_DIGEST: 'deployment-encryption-key-digest'
-  SECOND_SHIFT_AUDIT_SIGNING_KEY: 'audit-signing-key'
 })
 var secretNames = union(map(items(references), reference => reference.value), [])
 

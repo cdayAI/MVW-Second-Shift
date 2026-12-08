@@ -1471,6 +1471,15 @@ def get_external_agents() -> dict:
     raw = cfg.get("connectors", [])
     if isinstance(raw, str):
         raw = raw.split(",")
+    if "allow_legacy_signatures" in cfg:
+        default_legacy = True
+    else:
+        try:
+            from .enterprise import deployment_enterprise_enabled
+
+            default_legacy = not deployment_enterprise_enabled()
+        except Exception:
+            default_legacy = False
     return {
         "enable": coerce_bool(cfg.get("enable"), False),
         # Signed-identity enforcement on the gateway: when on, an agent
@@ -1482,7 +1491,7 @@ def get_external_agents() -> dict:
         "require_signed": _strict_config_bool(
             cfg, "require_signed", False, invalid=True),
         "allow_legacy_signatures": _strict_config_bool(
-            cfg, "allow_legacy_signatures", True, invalid=False),
+            cfg, "allow_legacy_signatures", default_legacy, invalid=False),
         # Governed-REST connectors external agents may EXECUTE through (the
         # enforcement tier above screening). Empty = screen-only; naming one
         # here is the operator's explicit decision to let foreign agents act

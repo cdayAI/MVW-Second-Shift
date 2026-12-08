@@ -100,7 +100,18 @@ class AwsKmsKEK:
             except ImportError as e:
                 raise EncryptionUnavailable(
                     "AWS KMS backend needs boto3 (pip install boto3)") from e
-            self._client = boto3.client("kms", region_name=self.region)
+            kwargs: dict[str, Any] = {"region_name": self.region}
+            try:
+                from botocore.config import Config as BotoConfig  # type: ignore
+
+                kwargs["config"] = BotoConfig(
+                    connect_timeout=5,
+                    read_timeout=10,
+                    retries={"max_attempts": 3, "mode": "standard"},
+                )
+            except ImportError:
+                pass
+            self._client = boto3.client("kms", **kwargs)
         return self._client
 
     def wrap(self, dek: bytes, *, context: bytes | None = None) -> bytes:
@@ -129,6 +140,7 @@ class GcpKmsKEK:
         self.key_id = _require(key_id or os.environ.get("MAVERICK_KMS_KEY_ID")
                                or cfg.get("key_id"), "key_id")
         self._client = client
+        self._injected_client = client is not None
 
     def _kms(self):
         if self._client is None:
@@ -142,16 +154,24 @@ class GcpKmsKEK:
         return self._client
 
     def wrap(self, dek: bytes, *, context: bytes | None = None) -> bytes:
-        resp = self._kms().encrypt(request={
-            "name": self.key_id, "plaintext": dek,
-            "additional_authenticated_data": context or b""})
+        kwargs = {} if self._injected_client else {"timeout": 10.0}
+        resp = self._kms().encrypt(
+            request={
+                "name": self.key_id, "plaintext": dek,
+                "additional_authenticated_data": context or b""},
+            **kwargs,
+        )
         return _GCP_MAGIC + resp.ciphertext
 
     def unwrap(self, wrapped: bytes, *, context: bytes | None = None) -> bytes:
         ct = _split_magic(_GCP_MAGIC, wrapped)
-        resp = self._kms().decrypt(request={
-            "name": self.key_id, "ciphertext": ct,
-            "additional_authenticated_data": context or b""})
+        kwargs = {} if self._injected_client else {"timeout": 10.0}
+        resp = self._kms().decrypt(
+            request={
+                "name": self.key_id, "ciphertext": ct,
+                "additional_authenticated_data": context or b""},
+            **kwargs,
+        )
         return resp.plaintext
 
 
@@ -411,8 +431,13 @@ class AzureKeyVaultKEK:
                 except ImportError as e:
                     raise EncryptionUnavailable(
                         "Azure Key Vault KMS backend needs azure-keyvault-keys and "
-                        'azure-identity (pip install "maverick-core[azure-kms]")') from e
-                self._clients[key_id] = CryptographyClient(key_id, DefaultAzureCredential())
+                        'azure-identity (pip install ".[azure]")') from e
+                self._clients[key_id] = CryptographyClient(
+                    key_id,
+                    DefaultAzureCredential(),
+                    connection_timeout=5,
+                    read_timeout=10,
+                )
         return self._clients[key_id]
 
     def _same_key(self, key_id: str) -> bool:
