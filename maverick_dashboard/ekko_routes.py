@@ -359,7 +359,8 @@ def _audit(kind: str, *, required: bool = False, **payload) -> bool:
             ) from exc
         # Pause/stop/erase already completed before their evidence call. Keep
         # the safety result, but never return a false successful audit status.
-        raise
+        log.warning("ekko: safety operation %s proceeded while audit refused: %s", kind, type(exc).__name__)
+        return False
     if required and not persisted:
         raise HTTPException(
             status_code=503,

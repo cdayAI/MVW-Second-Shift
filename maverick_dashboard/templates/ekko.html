@@ -201,37 +201,45 @@
       ? "Replace the recorder key for “" + device + "”? The key the recorder has now stops working straight away."
       : "Create a recorder key for “" + device + "”? It is shown once.";
     if (!(await window.mvConfirm(text, { okText: "Create the key" }))) return;
-    var out = await send("/api/v1/ekko/device-key", "POST", { device_id: device }, "create the recorder key");
-    if (!out || !out.device_key) return;
-    document.getElementById("ekko-key").textContent = out.device_key;
-    document.getElementById("ekko-key-file").textContent =
-      JSON.stringify({ server: root.getAttribute("data-server"), device_key: out.device_key }, null, 2);
-    var panel = document.getElementById("ekko-key-panel");
-    panel.hidden = false;
-    window.mvReveal(panel, { block: "center" });
+    button.disabled = true;
+    try {
+      var out = await send("/api/v1/ekko/device-key", "POST", { device_id: device }, "create the recorder key");
+      if (!out || !out.device_key) return;
+      button.setAttribute("data-replace", "1");
+      document.getElementById("ekko-key").textContent = out.device_key;
+      document.getElementById("ekko-key-file").textContent =
+        JSON.stringify({ server: root.getAttribute("data-server"), device_key: out.device_key }, null, 2);
+      var panel = document.getElementById("ekko-key-panel");
+      panel.hidden = false;
+      window.mvReveal(panel, { block: "center" });
+    } finally { button.disabled = false; }
   }
 
   async function eraseSession(button) {
     if (!(await window.mvConfirm("Erase this recording? This cannot be undone.", { okText: "Erase" }))) return;
+    button.disabled = true;
     var out = await send(sessions + "/" + encodeURIComponent(button.getAttribute("data-id")) + query, "DELETE", undefined, "erase this recording");
-    if (out) reload("Recording erased.");
+    if (out) reload("Recording erased."); else button.disabled = false;
   }
 
   // Suggestions are written as text, never as markup.
-  async function mine() {
+  async function mine(button) {
     var progress = document.getElementById("ekko-progress"), list = document.getElementById("ekko-patterns");
+    button.disabled = true;
     progress.textContent = "Looking…";
-    var out = await send("/api/v1/ekko/candidates/mine", "POST", { device_id: device }, "look for repeated work");
-    list.textContent = "";
-    if (!out) { progress.textContent = ""; return; }
-    progress.textContent = out.count
-      ? "Found " + out.count + (out.count === 1 ? " pattern to investigate." : " patterns to investigate.")
-      : (out.progress && out.progress.next_step) || "No repeated work was found yet.";
-    (out.candidates || []).forEach(function (candidate) {
-      var item = document.createElement("li");
-      item.textContent = candidate.title + ". Seen " + candidate.occurrences + " times on " + candidate.distinct_days + " different days.";
-      list.appendChild(item);
-    });
+    try {
+      var out = await send("/api/v1/ekko/candidates/mine", "POST", { device_id: device }, "look for repeated work");
+      list.textContent = "";
+      if (!out) { progress.textContent = ""; return; }
+      progress.textContent = out.count
+        ? "Found " + out.count + (out.count === 1 ? " pattern to investigate." : " patterns to investigate.")
+        : (out.progress && out.progress.next_step) || "No repeated work was found yet.";
+      (out.candidates || []).forEach(function (candidate) {
+        var item = document.createElement("li");
+        item.textContent = candidate.title + ". Seen " + candidate.occurrences + " times on " + candidate.distinct_days + " different days.";
+        list.appendChild(item);
+      });
+    } finally { button.disabled = false; }
   }
 
   document.addEventListener("click", async function (event) {
@@ -240,7 +248,7 @@
     var name = button.getAttribute("data-ekko");
     if (name === "key") return createKey(button);
     if (name === "erase-session") return eraseSession(button);
-    if (name === "mine") return mine();
+    if (name === "mine") return mine(button);
     var action = actions[name];
     if (!action) return;
     if (action.ask && !(await window.mvConfirm(action.ask, { okText: action.ok }))) return;
@@ -254,10 +262,13 @@
     event.preventDefault();
     var chosen = Array.prototype.map.call(enroll.querySelectorAll("input[name=apps]:checked"), function (box) { return box.value; });
     if (!chosen.length) { window.mvToast("Choose at least one app.", { error: true }); return; }
+    var submitBtn = enroll.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     var out = await send("/api/v1/ekko/enroll", "POST", {
       device_id: device, apps: chosen, days: Number(enroll.elements.days.value),
       acknowledge_capture_scope: enroll.elements.consent.checked }, "enroll this computer");
     if (out) reload("Consent recorded. Recording has not started.");
+    else if (submitBtn) submitBtn.disabled = false;
   });
 
   [["ekko-key-copy", "ekko-key"], ["ekko-key-file-copy", "ekko-key-file"]].forEach(function (pair) {

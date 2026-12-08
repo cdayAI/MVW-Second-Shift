@@ -213,11 +213,28 @@ def push(fac_id: str, number: int, who: str, *, confirm_project: str, confirm_ag
         return _send(record, number, who, s, name, body, mode)
 
 
+def _audit_soft(kind: str, record: dict[str, Any], number: int, who: str, project: str, name: str, **payload: Any) -> bool:
+    from maverick.audit import AuditRefused
+
+    try:
+        return _audit(kind, record, number, who, project, name, **payload)
+    except AuditRefused:
+        log.warning("foundry push: post-request audit event %s refused", kind)
+        return False
+
+
 def _send(record: dict[str, Any], number: int, who: str, s: FoundrySettings, name: str, body: dict[str, Any], mode: str) -> dict[str, Any]:
+    from maverick.audit import AuditRefused
+
     from .. import agent_watch
 
-    if not _audit("factory_foundry_push_requested", record, number, who, s.project, name, mode=mode):
+    try:
+        recorded = _audit("factory_foundry_push_requested", record, number, who, s.project, name, mode=mode)
+    except AuditRefused as exc:
+        raise FactoryError("The audit log could not take a record of this request, so nothing was sent.", 503) from exc
+    if not recorded:
         raise FactoryError("The audit log could not take a record of this request, so nothing was sent.", 503)
+    token = ""
     try:
         token = _token(s)
         if mode == "create":
@@ -228,19 +245,21 @@ def _send(record: dict[str, Any], number: int, who: str, s: FoundrySettings, nam
             "POST", url, headers={"Accept": "application/json", "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             timeout=agent_watch.limits().timeout_seconds, max_bytes=1_000_000, json_body=payload, ok=(200, 201), error_body=True)
     except FactoryError as exc:
-        _audit("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="not_sent")
+        _audit_soft("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="not_sent")
         raise exc
     except agent_watch.WatchError as exc:
-        _audit("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="failed")
+        _audit_soft("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="failed")
         raise FactoryError(f"{agent_watch._safe_message(exc)} Nothing was changed in Second Shift. The request was not repeated.", 502) from None
     except Exception as exc:
         log.warning("foundry push stopped unexpectedly (%s)", type(exc).__name__)
-        _audit("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="failed")
+        _audit_soft("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="failed")
         raise FactoryError("The push stopped because of an unexpected problem. The server log has the details. The request was not repeated.", 502) from None
+    if code == 401 and token:
+        agent_watch._forget_token(token)
     if code not in (200, 201):
-        _audit("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="refused", http_status=code)
+        _audit_soft("factory_foundry_push_failed", record, number, who, s.project, name, mode=mode, outcome="refused", http_status=code)
         raise FactoryError(f"{_refusal(code)} Nothing was changed in Second Shift. The request was not repeated.", 502)
-    _audit("factory_foundry_push_made", record, number, who, s.project, name, mode=mode, outcome="created", http_status=code)
+    _audit_soft("factory_foundry_push_made", record, number, who, s.project, name, mode=mode, outcome="created", http_status=code)
     linked, note = _link(record, number, who, s.project, name)
     return {"ok": True, "project": s.project, "agent": name, "mode": mode, "external_ref": external_ref(s.project, name) if linked else None,
             "linked": linked, "message": (f"The agent {name} was {'created' if mode == 'create' else 'given a new version'} in {s.project}. " + note).strip()}
@@ -268,8 +287,11 @@ def _link(record: dict[str, Any], number: int, who: str, project: str, name: str
         store.change(record["id"], who, "foundry_pushed", apply)
     except (FactoryError, external_agents.ExternalAgentsError) as exc:
         log.warning("foundry push could not link the enrollment")
-        from maverick.audit import audit_event
+        from maverick.audit import AuditRefused, audit_event
 
-        audit_event("factory_foundry_link_failed", agent="factory", factory_agent=record["id"], external_agent=record["agent_id"], reason=str(exc)[:200])
+        try:
+            audit_event("factory_foundry_link_failed", agent="factory", factory_agent=record["id"], external_agent=record["agent_id"], reason=str(exc)[:200])
+        except AuditRefused:
+            log.warning("foundry push: link_failed audit refused")
         return False, (f"It could not be linked to this agent in Second Shift ({exc}). Set the platform link {ref} on the Outside agents page by hand.")
     return True, "Second Shift now ties changes made to it in Foundry to this agent."

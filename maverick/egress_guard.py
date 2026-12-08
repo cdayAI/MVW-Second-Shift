@@ -197,6 +197,20 @@ def _denied(url: str) -> str | None:
     except Exception:  # failure-policy: fail_closed -- host policy is unavailable
         log.exception("egress guard: hostname parsing unavailable; refusing egress")
         return "egress policy could not be evaluated, so the boundary stays closed"
+    try:
+        import ipaddress
+
+        from .tools._ssrf import _normalized_host, _scoped_private_hosts
+
+        scoped = _scoped_private_hosts.get()
+        if host and scoped:
+            norm_host = _normalized_host(host)
+            if norm_host in scoped and ipaddress.ip_address(norm_host).is_loopback:
+                return None
+    except ValueError:
+        pass
+    except Exception:
+        pass
     tenant_denied = False
     try:
         from .enterprise import egress_permitted

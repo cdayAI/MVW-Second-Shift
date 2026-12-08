@@ -158,8 +158,17 @@ class ServiceNowWatcher:
 
     def test_connection(self) -> None:
         host = self._instances[0]
-        url = _LIST.format(host=host, table=_AGENTS[0], fields="sys_id")
-        agent_watch.Reader().first_page(f"{url}&sysparm_offset=0", bearer=self._token(host), items="result")
+        reader = agent_watch.Reader()
+        token = self._token(host)
+        for table_name, _fields in (_AGENTS, _CONFIGS, _VERSIONS, _TOOLS):
+            url = (
+                f"https://{host}/api/now/table/{table_name}"
+                "?sysparm_query=ORDERBYsys_id&sysparm_fields=sys_id"
+                "&sysparm_display_value=false&sysparm_exclude_reference_link=true"
+                "&sysparm_limit=1&sysparm_offset=0"
+            )
+            with _within(f"table {table_name}"):
+                reader.first_page(url, bearer=token, items="result")
 
     def _token(self, host: str) -> str:
         """A bearer token for one instance. The two values are read now, so a

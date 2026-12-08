@@ -1,24 +1,10 @@
 """Single source of truth for reading the tamper-evident audit NDJSON log.
 
-Three read-side consumers share the same three steps here instead of each
-re-implementing them with ad-hoc globs and filename literals:
-
-  - :mod:`maverick.audit.export` (SIEM export / ``maverick audit export``),
-  - :mod:`maverick.dsar` (GDPR Art. 15/20 subject-access export),
-  - :mod:`maverick.soc2` (the audit-chain compliance probe).
-
-They drifted apart in ways that were quietly wrong -- ``dsar`` read the
-cross-file ``anchors.ndjson`` tip-ledger as if it were a day-file and ignored
-at-rest sealing, while ``export`` excluded the ledger and decrypted sealed
-segments. This module defines, once:
-
-  - :func:`day_files` -- what counts as a day-file (re-exported from
-    :mod:`maverick.audit.signing`, where the ``YYYY-MM-DD`` pattern and the
-    :data:`ANCHOR_FILENAME` constant live), so the anchor ledger is excluded the
-    same way everywhere; and
-  - :func:`iter_events` -- how to turn the selected day-files into event dicts,
-    transparently reading plaintext or authenticated sealed frames, and
-    recording malformed/unreadable input in a separate coverage report.
+Provides bounded, read-only helpers (:func:`tail_events`,
+:func:`read_exact_event`) over day-named audit segment files excluded from the
+cross-file ``anchors.ndjson`` tip ledger by :func:`maverick.audit.signing.day_files`.
+Transparently reads plaintext or authenticated sealed segments and records
+malformed/unreadable input in a separate :class:`~maverick.audit.segments.ReadReport`.
 
 Read-only: nothing here ever mutates the log or touches the signing chain.
 """

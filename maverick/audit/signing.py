@@ -1354,8 +1354,8 @@ def _file_tip_and_count(path: Path) -> tuple[str, int]:
 def day_files(audit_dir: Path) -> list[Path]:
     """Date-named day-files (YYYY-MM-DD.ndjson), excluding the anchor ledger.
 
-    The single definition of "what counts as an audit day-file"; the read-side
-    consumers (export / dsar / soc2) reach it via :mod:`maverick.audit.reader`.
+    The single definition of "what counts as an audit day-file" used by
+    :mod:`maverick.audit.reader` and audit maintenance utilities.
     """
     try:
         return sorted(

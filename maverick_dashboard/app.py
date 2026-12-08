@@ -1473,7 +1473,7 @@ def _browser_auth_refusal(request: Request) -> Response | None:
                     {
                         "detail": (
                             "Local API writes need an Origin header matching this Second Shift "
-                            "address, or an API key created in Account > API keys and sent as "
+                            "address, or an API key provided by an administrator and sent as "
                             "Authorization: Bearer <key>. See the REST API guide."
                             if script_without_origin else
                             "cross-site request blocked — for your security, changes must "
@@ -2128,13 +2128,19 @@ def external_agents_page(request: Request) -> HTMLResponse:
     level, platform = query.get("level", ""), query.get("platform", "")
     add, connect = query.get("add", ""), query.get("connect", "")
     enabled = xa.enabled()
-    agents = xa.roster()
+    try:
+        agents = xa.roster()
+    except xa.ExternalAgentsDependencyError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     claimed = frozenset(str(agent.get("external_ref") or "").casefold() for agent in agents) - {""}
     can_manage = enabled and has_permission(request, "admin")
     pending_enrollments = []
     if can_manage:
         actor = external_enrollment_actor(request)
-        reserved, pending_enrollments = xa.pending_discovery_enrollments(actor)
+        try:
+            reserved, pending_enrollments = xa.pending_discovery_enrollments(actor)
+        except xa.ExternalAgentsDependencyError as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
         claimed |= reserved
     checks = _platform_checks_view(claimed) if enabled else None
     found = (checks or {}).get("not_enrolled") or []

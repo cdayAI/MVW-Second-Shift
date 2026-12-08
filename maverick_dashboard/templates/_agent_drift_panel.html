@@ -104,19 +104,23 @@
   }
   async function send(path, body, what) {
     try { return await window.mvFetchJSON(base + path, post(path, body), what); }
-    catch (e) { return { failed: e.message || "The request did not go through." }; }
+    catch (e) { return { failed: e.message || "The request did not go through.", status: e.status }; }
   }
   function done(message) { window.mvToast(message); setTimeout(function () { window.location.reload(); }, 400); }
   var approve = document.getElementById("drift-approve");
   if (approve) approve.addEventListener("click", async function () {
     if (!(await window.mvConfirm("Approve this agent's recent behaviour and setup as its baseline? Earlier findings are cleared and later changes are compared with this.", { okText: "Approve baseline" }))) return;
-    var out = await send("/baseline", {}, "approve the baseline");
-    if (out.failed) {
-      if (!(await window.mvConfirm(out.failed + " Approve it anyway?", { okText: "Approve anyway" }))) return;
-      out = await send("/baseline", { force: true }, "approve the baseline");
-      if (out.failed) { window.mvToast(out.failed, { error: true }); return; }
-    }
-    done("Baseline approved.");
+    approve.disabled = true;
+    try {
+      var out = await send("/baseline", {}, "approve the baseline");
+      if (out.failed) {
+        if (out.status !== 409) { window.mvToast(out.failed, { error: true }); return; }
+        if (!(await window.mvConfirm(out.failed + " Approve it anyway?", { okText: "Approve anyway" }))) return;
+        out = await send("/baseline", { force: true }, "approve the baseline");
+        if (out.failed) { window.mvToast(out.failed, { error: true }); return; }
+      }
+      done("Baseline approved.");
+    } finally { approve.disabled = false; }
   });
   var platformSwitch = document.getElementById("platform-switch");
   if (platformSwitch) platformSwitch.addEventListener("click", async function () {
@@ -126,23 +130,31 @@
       ? "Switch " + name + " back on at " + where + "? It will be able to work there again."
       : "Switch " + name + " off at " + where + "? It stops working there, not only here, until someone switches it back on. The request is sent once and is not retried.";
     if (!(await window.mvConfirm(ask, { okText: turnOn ? "Switch back on" : "Switch off" }))) return;
+    platformSwitch.disabled = true;
     try {
       var out = await window.mvFetchJSON("/api/v1/external-agents/" + encodeURIComponent(panel.getAttribute("data-agent")) + "/platform-switch",
         post("", { action: turnOn ? "on" : "off", confirmed: true }), turnOn ? "switch the agent back on" : "switch the agent off");
       done((out && out.message) || "Done.");
     } catch (e) { window.mvToast(e.message || "The request did not go through.", { error: true }); }
+    finally { platformSwitch.disabled = false; }
   });
   var check = document.getElementById("drift-check");
   if (check) check.addEventListener("click", async function () {
-    var out = await send("/check", {}, "check for changes");
-    if (out.failed) { window.mvToast(out.failed, { error: true }); return; }
-    done((out.new_findings || []).length ? "New changes found." : "Checked. Nothing new.");
+    check.disabled = true;
+    try {
+      var out = await send("/check", {}, "check for changes");
+      if (out.failed) { window.mvToast(out.failed, { error: true }); return; }
+      done((out.new_findings || []).length ? "New changes found." : "Checked. Nothing new.");
+    } finally { check.disabled = false; }
   });
   panel.querySelectorAll("[data-drift-ack]").forEach(function (b) {
     b.addEventListener("click", async function () {
-      var out = await send("/acknowledge", { finding: b.getAttribute("data-drift-ack") }, "acknowledge the change");
-      if (out.failed) { window.mvToast(out.failed, { error: true }); return; }
-      done("Acknowledged.");
+      b.disabled = true;
+      try {
+        var out = await send("/acknowledge", { finding: b.getAttribute("data-drift-ack") }, "acknowledge the change");
+        if (out.failed) { window.mvToast(out.failed, { error: true }); return; }
+        done("Acknowledged.");
+      } finally { b.disabled = false; }
     });
   });
 })();

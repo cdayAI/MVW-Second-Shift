@@ -42,8 +42,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from maverick.goal_mutations import START_RETRY_KEY_PATTERN
 
@@ -126,20 +126,22 @@ class ExternalDeclaredIn(BaseModel):
 
 
 class ExternalRunIn(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     title: str = Field(min_length=1, max_length=500)
     outcome: str = Field(max_length=20)
     summary: str = Field(default="", max_length=4000)
     steps: list[str] = Field(default_factory=list, max_length=50)
     cost_dollars: float = Field(default=0.0, ge=0, le=1_000_000)
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    tool_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0, le=2**63 - 1)
+    output_tokens: int = Field(default=0, ge=0, le=2**63 - 1)
+    tool_calls: int = Field(default=0, ge=0, le=2**63 - 1)
     # The name of each tool the run used, one entry per call (names only,
     # never arguments), and the agent's own statement of its build. Both
     # feed drift detection; neither is stored with the run.
     tools: list[Annotated[str, Field(max_length=256)]] = Field(default_factory=list, max_length=1000)
     declared: ExternalDeclaredIn | None = None
-    duration_seconds: float = Field(default=0.0, ge=0)
+    duration_seconds: float = Field(default=0.0, ge=0, le=31_536_000)
     department: str = Field(default="", max_length=100)
     # Send a stable key per logical run and retries become exactly-once:
     # a replay returns the original goal instead of double-counting.
@@ -163,19 +165,21 @@ class ExternalRunStartIn(BaseModel):
 
 
 class ExternalRunFinishIn(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     outcome: str = Field(max_length=20)
     summary: str = Field(default="", max_length=4000)
     steps: list[str] = Field(default_factory=list, max_length=50)
     cost_dollars: float = Field(default=0.0, ge=0, le=1_000_000)
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    tool_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0, le=2**63 - 1)
+    output_tokens: int = Field(default=0, ge=0, le=2**63 - 1)
+    tool_calls: int = Field(default=0, ge=0, le=2**63 - 1)
     # The name of each tool the run used, one entry per call (names only,
     # never arguments), and the agent's own statement of its build. Both
     # feed drift detection; neither is stored with the run.
     tools: list[Annotated[str, Field(max_length=256)]] = Field(default_factory=list, max_length=1000)
     declared: ExternalDeclaredIn | None = None
-    duration_seconds: float = Field(default=0.0, ge=0)
+    duration_seconds: float = Field(default=0.0, ge=0, le=31_536_000)
     idempotency_key: str = Field(default="", max_length=128)
 
 
@@ -358,7 +362,8 @@ def external_run_start(
 
 @router.post("/runs/{goal_id}/heartbeat")
 def external_run_heartbeat(
-    goal_id: int, agent_id: str = Depends(_require_agent),
+    goal_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    agent_id: str = Depends(_require_agent),
 ) -> dict:
     """Keep a live run alive and learn whether to continue — ``continue:
     false`` is the kill switch reaching mid-flight work."""
@@ -369,7 +374,8 @@ def external_run_heartbeat(
 
 @router.post("/runs/{goal_id}/finish")
 def external_run_finish(
-    goal_id: int, payload: ExternalRunFinishIn,
+    goal_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    payload: ExternalRunFinishIn,
     agent_id: str = Depends(_require_agent),
 ) -> dict:
     """Close a live run or return its confirmed result to an exact retry."""
@@ -400,7 +406,7 @@ def external_screen(
 
 @router.get("/approvals/{approval_id}")
 def external_approval_status(
-    approval_id: int,
+    approval_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
     binding_sha256: str = Query(default="", max_length=64),
     agent_id: str = Depends(_require_agent),
 ) -> dict:

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -159,7 +160,16 @@ class TokenProvider:
             if status != 200 or not isinstance(body, dict) or not body.get("access_token"):
                 raise TeamsSendError(explain_token_failure(status, body))
             self._token = str(body["access_token"])
-            self._expires = time.monotonic() + float(body.get("expires_in") or 3600)
+            raw_exp = body.get("expires_in")
+            ttl = 3600.0
+            if not isinstance(raw_exp, bool) and raw_exp is not None:
+                try:
+                    parsed_exp = float(raw_exp)
+                except (TypeError, ValueError, OverflowError):
+                    parsed_exp = 0.0
+                if math.isfinite(parsed_exp) and parsed_exp > 0:
+                    ttl = parsed_exp
+            self._expires = time.monotonic() + ttl
             return self._token
 
 
@@ -577,7 +587,12 @@ class TeamsBot:
             return {"statusCode": 400, "type": "application/vnd.microsoft.error",
                     "value": {"code": "BadRequest", "message": "The request has no id."}}
         try:
-            approval_id = int(data.get("approval_id"))
+            raw_id = data.get("approval_id")
+            if isinstance(raw_id, bool):
+                raise ValueError("bool is not an approval_id")
+            approval_id = int(raw_id)
+            if not 1 <= approval_id <= 2**63 - 1:
+                raise ValueError("approval_id out of range")
         except (TypeError, ValueError):
             return teams_cards.message_response("This card is missing its request number.")
         world = self._world()
@@ -913,7 +928,7 @@ async def teams_webhook(request: Request) -> JSONResponse:
     body = await _read_webhook_body(request)
     try:
         activity = json.loads(body or b"{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         raise HTTPException(status_code=400, detail="bad JSON") from None
     if not isinstance(activity, dict):
         raise HTTPException(status_code=400, detail="bad JSON")
@@ -1061,6 +1076,8 @@ async def teams_link(request: Request) -> dict:
     """Link a person's Teams account, by their Entra object id or user principal name (administrators)."""
     require_permission(request, "admin")
     require_global_permission(request, "admin")
+    from . import step_up
+    step_up.require_recent_mfa(request, "change_auth_settings")
     from maverick import teams_identity
 
     body = await _json_object(request)
@@ -1076,6 +1093,8 @@ async def teams_link(request: Request) -> dict:
 async def teams_unlink(request: Request, teams_id: str) -> dict:
     require_permission(request, "admin")
     require_global_permission(request, "admin")
+    from . import step_up
+    step_up.require_recent_mfa(request, "change_auth_settings")
     from maverick import teams_identity
 
     try:
@@ -1096,6 +1115,8 @@ async def teams_link_code(request: Request) -> JSONResponse:
     shown once and never accepted while Entra sign-in is on."""
     require_permission(request, "admin")
     require_global_permission(request, "admin")
+    from . import step_up
+    step_up.require_recent_mfa(request, "change_auth_settings")
     from maverick import teams_identity
     from maverick.oidc import oidc_enabled
 
@@ -1139,7 +1160,7 @@ async def teams_me(request: Request) -> dict:
 async def _json_object(request: Request) -> dict:
     try:
         body = await request.json()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise HTTPException(status_code=422, detail="Send the details as JSON.") from None
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="Send the details as a JSON object.")

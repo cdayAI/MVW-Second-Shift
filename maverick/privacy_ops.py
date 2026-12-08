@@ -23,10 +23,9 @@ artifacts meant to be exported and audited, not secrets):
   ``draft_from_assessment`` turns a completed PIA into a draft RoPA entry
   (answers map onto Art. 30 fields), which is the system-of-record moment:
   assessments feed the inventory instead of dying in a filing cabinet.
-* **DSAR requests** — a tracker with statutory due dates (30 days) over the
-  REAL fulfillment machinery: access/portability exports run
-  :func:`maverick.dsar.export_subject_data`; erasure records a structured
-  argument vector for an authenticated operator workflow (destructive
+* **DSAR requests** — a tracker with statutory due dates (30 days): access
+  and portability records track fulfillment state, and erasure records a
+  structured argument vector for an authenticated operator workflow (destructive
   fulfillment stays deliberate and no shell command is rendered).
 
 Gated by ``[privacy_ops] enable`` (default on — local record stores, already

@@ -18,6 +18,7 @@ statistics, and no error message repeats a value that was sent.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -124,10 +125,18 @@ async def _batch(request: Request) -> SamplesIn:
 def _throttle(caller: str, model: str, per_minute: int) -> None:
     now = time.monotonic()
     bucket = (caller, model)
-    from .worker_coordination import active_root, rate_allowed
+    from .worker_coordination import RateConnectionBusy, active_root, rate_allowed
 
     if (root := active_root()) is not None:
-        if not rate_allowed(root, "models", bucket, per_minute, _RATE_BUCKET_CAP):
+        try:
+            allowed = rate_allowed(root, "models", bucket, per_minute, _RATE_BUCKET_CAP)
+        except (RateConnectionBusy, sqlite3.OperationalError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Rate limit state is busy; retry shortly.",
+                headers={"Retry-After": "1"},
+            ) from exc
+        if not allowed:
             raise HTTPException(status_code=429, detail="Too many batches are arriving. Try again in a minute.",
                                 headers={"Retry-After": "60"})
         return
@@ -239,6 +248,7 @@ async def send_samples(request: Request, model_id: str) -> dict:
 
     by = caller_principal(request) or "operator"
     batch = await _batch(request)
+    await _call(lambda: model_register.get(model_id))
     _throttle(by, model_id, model_drift.settings()["batches_per_minute"])
     return _answer(await _call(lambda: model_register.receive_samples(
         model_id, _samples(batch), purpose=batch.purpose, by=by)))
@@ -287,18 +297,20 @@ async def agent_send_samples(request: Request, model_id: str, agent_id: str = De
     from maverick import model_drift, model_register
 
     batch = await _batch(request)
-    _throttle(f"agent:{agent_id}", model_id, model_drift.settings()["batches_per_minute"])
 
-    def send() -> dict:
+    def check_allowed() -> None:
         try:
             allowed = agent_id in model_register.agents_using(model_id, refresh=True)
         except model_register.ModelNotFound:
             allowed = False
         if not allowed:
             raise PermissionError
-        return model_register.receive_samples(model_id, _samples(batch), purpose=batch.purpose, by=f"agent:{agent_id}")
 
     try:
-        return _answer(await _call(send))
+        await _call(check_allowed)
     except PermissionError:
         raise HTTPException(status_code=403, detail="This agent is not listed as using that model.") from None
+
+    _throttle(f"agent:{agent_id}", model_id, model_drift.settings()["batches_per_minute"])
+    return _answer(await _call(lambda: model_register.receive_samples(
+        model_id, _samples(batch), purpose=batch.purpose, by=f"agent:{agent_id}")))

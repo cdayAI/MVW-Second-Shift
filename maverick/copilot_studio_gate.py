@@ -565,9 +565,11 @@ def _decide(req: ToolRequest, settings: GateSettings, now: float) -> tuple[Verdi
         return Verdict(False, str(screened.get("rule") or "allow"), screened=True), reference
     if screened.get("requires_approval"):
         approval_id = int(screened["approval_id"])
+        binding = str(screened.get("approval_binding_sha256") or "")
         with _store() as data:
             data["tickets"][_digest(data["salt"], req)] = {
-                "agent_id": agent_id, "approval_id": approval_id, "created": now, "used": False}
+                "agent_id": agent_id, "approval_id": approval_id,
+                "approval_binding_sha256": binding, "created": now, "used": False}
         return _needs_approval(str(screened.get("rule") or "approval_required"), approval_id,
                                screened=True), reference
     return _refusal(screened), reference
@@ -594,7 +596,11 @@ def _ticket_state(agent_id: str, ticket: dict) -> str:
     """"approved", "denied", "pending", or "unknown" for a ticket's approval."""
     from . import external_agents as xa
     try:
-        return str(xa.approval_status(agent_id, int(ticket["approval_id"]))["status"])
+        return str(xa.approval_status(
+            agent_id,
+            int(ticket["approval_id"]),
+            expected_binding_sha256=str(ticket.get("approval_binding_sha256") or ""),
+        )["status"])
     except xa.ExternalAgentsError:
         return "unknown"
 

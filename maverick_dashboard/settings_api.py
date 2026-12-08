@@ -150,9 +150,15 @@ async def review_warning_days(request: Request, response: Response, body: Warnin
 async def apply_warning_days(request: Request, response: Response, body: WarningApplyIn) -> dict:
     from maverick import editable_settings
 
+    from . import step_up
+
+    def _work(authority):
+        step_up.require_recent_mfa(request, "change_auth_settings")
+        return editable_settings.apply_warning_days(body.value, body.review_revision, authority=authority)
+
     return await _warning_call(
         request, response,
-        lambda authority: editable_settings.apply_warning_days(body.value, body.review_revision, authority=authority),
+        _work,
         applying=True,
     )
 
@@ -173,6 +179,9 @@ async def change_setting(request: Request, key: str, body: ChangeIn) -> dict:
     require_permission(request, "admin")
     require_global_permission(request, "admin")
     _same_origin(request)
+    from . import step_up
+
+    step_up.require_recent_mfa(request, "change_auth_settings")
     from maverick import editable_settings
 
     return await _run(lambda: editable_settings.change(key, body.value, actor=_actor(request)))
@@ -184,6 +193,9 @@ async def reset_setting(request: Request, key: str, body: ResetIn) -> dict:
     require_permission(request, "admin")
     require_global_permission(request, "admin")
     _same_origin(request)
+    from . import step_up
+
+    step_up.require_recent_mfa(request, "change_auth_settings")
     from maverick import editable_settings
 
     return await _run(lambda: editable_settings.reset(key, actor=_actor(request)))
@@ -206,6 +218,9 @@ async def change_platform(request: Request, platform: str, body: PlatformChangeI
     require_permission(request, "admin")
     require_global_permission(request, "admin")
     _same_origin(request)
+    from . import step_up
+
+    step_up.require_recent_mfa(request, "change_auth_settings")
     from maverick import editable_settings
 
     changes = body.model_dump(exclude_none=True, exclude={"confirmed"})

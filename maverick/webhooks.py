@@ -233,13 +233,14 @@ def _post_result(url: str, body: bytes, headers: dict[str, str],
     # webhook dispatcher be used as an SSRF proxy. safe_client resolves once,
     # rejects any non-public address, and pins the connection (no rebind).
     try:
+        from .enterprise import EgressBlocked
         from .tools._ssrf import BlockedHost, safe_client
     except Exception:  # pragma: no cover - guard unavailable
         return None, 0, "", NotSent("SSRF guard unavailable")
     try:
         client = safe_client(url, timeout=timeout)
-    except BlockedHost as e:
-        log.warning("webhooks: %s blocked (SSRF guard): %s", safe_url, e)
+    except (BlockedHost, EgressBlocked, ValueError) as e:
+        log.warning("webhooks: %s blocked (address/egress guard): %s", safe_url, e)
         return None, 0, "", NotSent(f"blocked by the address guard: {scrub(str(e))[:120]}")
     started = time.monotonic()
     try:
@@ -263,6 +264,10 @@ def _post_result(url: str, body: bytes, headers: dict[str, str],
             log.warning("webhooks: %s returned %d: %s", safe_url, resp.status_code, snippet)
             return resp.status_code, latency, snippet, f"HTTP {resp.status_code}"
         return resp.status_code, latency, snippet, ""
+    except EgressBlocked as e:
+        latency = int((time.monotonic() - started) * 1000)
+        log.warning("webhooks: %s blocked (egress guard): %s", safe_url, scrub(str(e)))
+        return None, latency, "", NotSent(f"EgressBlocked: {scrub(str(e))[:120]}")
     except Exception as e:
         latency = int((time.monotonic() - started) * 1000)
         log.warning("webhooks: %s failed: %s: %s", safe_url, type(e).__name__, scrub(str(e)))

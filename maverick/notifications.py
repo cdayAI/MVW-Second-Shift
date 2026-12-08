@@ -400,16 +400,25 @@ def send_email(to: str, subject: str, text_body: str, *, html_body: str | None =
     recipient = " ".join(str(to or "").split())
     if not recipient or "@" not in recipient:
         return False
+    clean_subject = " ".join(str(subject or "Second Shift").split())[:200]
     if not mail["host"] or not mail["from_address"]:
         # No dedicated alert server: the platform mailer's [email] account
         # (invitations use it) carries the plain-text version.
+        from email.utils import getaddresses
+
         try:
             from .mailer import MailerError, MailerNotSent, configured, send
 
             if not configured():
                 return False
-            send(recipient, str(subject or "Second Shift"), str(text_body or ""))
-            return True
+            targets = [addr.strip() for _, addr in getaddresses([recipient]) if addr and "@" in addr]
+            if not targets:
+                targets = [recipient]
+            sent_any = False
+            for target in targets:
+                send(target, clean_subject, str(text_body or ""))
+                sent_any = True
+            return sent_any
         except MailerNotSent as e:
             # The mailer's own "definitely not sent": it could not connect or
             # log in, the recipient was refused, or sending is off. Stays a
@@ -423,12 +432,17 @@ def send_email(to: str, subject: str, text_body: str, *, html_body: str | None =
     problem = _smtp_tls_problem(mail)
     if problem:
         return _not_sent(problem, retry=False)
+    if any(ch in mail["from_address"] for ch in ("\r", "\n")):
+        return _not_sent("The sending email address is not valid.", retry=False)
     message = EmailMessage()
-    message["From"] = mail["from_address"]
-    message["To"] = recipient
-    message["Subject"] = " ".join(str(subject or "Second Shift").split())[:200]
-    message["Date"] = formatdate(localtime=True)
-    message["Message-ID"] = make_msgid(domain=_sender_domain(mail["from_address"]) or "second-shift.local")
+    try:
+        message["From"] = mail["from_address"]
+        message["To"] = recipient
+        message["Subject"] = clean_subject
+        message["Date"] = formatdate(localtime=True)
+        message["Message-ID"] = make_msgid(domain=_sender_domain(mail["from_address"]) or "second-shift.local")
+    except ValueError:
+        return _not_sent("The alert email addresses could not be formatted.", retry=False)
     # One-click unsubscribe (RFC 8058) and similar list headers; values are
     # links Second Shift made, never message content.
     for name, value in (headers or {}).items():

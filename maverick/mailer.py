@@ -234,7 +234,7 @@ def _ses_send(from_addr: str, to: str, subject: str, body: str, *, before_effect
         import boto3
     except ModuleNotFoundError as e:  # pragma: no cover - depends on install extra
         raise MailerNotSent(
-            "EMAIL_PROVIDER=ses needs boto3 (install the maverick-core [s3] extra)"
+            "EMAIL_PROVIDER=ses requires boto3 to be installed."
         ) from e
     from botocore.config import Config
 

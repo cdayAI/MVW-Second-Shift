@@ -55,12 +55,24 @@ class StepUpRequired(HTTPException):
 def _referring_page(request: Request) -> str:
     """The same-origin page a request was sent from, or ``/``."""
     from .oidc_login import _safe_return_to
+    from .request_origin import _origin, configured_public_url
 
-    try:
-        referer = urlsplit(request.headers.get("referer") or "")
-    except ValueError:
+    raw_ref = request.headers.get("referer") or ""
+    ref_origin = _origin(raw_ref)
+    if ref_origin is None:
         return "/"
-    if not referer.netloc or referer.netloc != request.url.netloc:
+    allowed_origins = {_origin(str(request.url))}
+    try:
+        pub = configured_public_url()
+        if pub:
+            allowed_origins.add(_origin(pub))
+    except (OSError, TypeError, ValueError):
+        pass
+    if ref_origin not in allowed_origins:
+        return "/"
+    try:
+        referer = urlsplit(raw_ref)
+    except ValueError:
         return "/"
     page = referer.path or "/"
     if referer.query:
@@ -75,12 +87,15 @@ def reauthenticate_url(request: Request | None) -> str:
     sent it: its own path often has no GET route (a form's POST target), so
     returning there would end on an error page after signing in again.
     """
+    from .oidc_login import _safe_return_to
+
     return_to = "/"
     if request is not None:
         if request.method == "GET":
-            return_to = request.url.path
+            candidate = request.url.path or "/"
             if request.url.query:
-                return_to = f"{return_to}?{request.url.query}"
+                candidate = f"{candidate}?{request.url.query}"
+            return_to = _safe_return_to(candidate)
         else:
             return_to = _referring_page(request)
     encoded = quote(return_to, safe="")

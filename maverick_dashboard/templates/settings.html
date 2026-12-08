@@ -182,7 +182,11 @@
     line.className = isError ? "danger-text" : "muted";
   }
   async function save(form, payload, path, ask, okText) {
+    if (form._mvSaving) return;
     if (!(await window.mvConfirm(ask, { okText: okText }))) return;
+    form._mvSaving = true;
+    var buttons = form.querySelectorAll('button[type="submit"], [data-settings-reset]');
+    Array.prototype.forEach.call(buttons, function (b) { b.disabled = true; });
     say(form, "", false);
     try {
       var row = await window.mvFetchJSON("/api/v1/settings/" + encodeURIComponent(form.dataset.key) + path,
@@ -204,6 +208,9 @@
     } catch (e) {
       say(form, e.message || "The change was not saved.", true);
       window.mvToast(e.message || "The change was not saved.", { error: true });
+    } finally {
+      form._mvSaving = false;
+      Array.prototype.forEach.call(buttons, function (b) { b.disabled = false; });
     }
   }
   Array.prototype.forEach.call(document.querySelectorAll("form.settings-row"), function (form) {

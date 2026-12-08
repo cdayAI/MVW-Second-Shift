@@ -24,7 +24,7 @@ import logging
 import re
 import time
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -165,5 +165,11 @@ async def analyze_tool_execution(request: Request):
 async def seen_agents(request: Request) -> dict:
     """Agents that asked about a tool while not enrolled in Second Shift."""
     require_permission(request, "view")
-    rows = await run_in_threadpool(gate.seen_unenrolled)
+    try:
+        rows = await run_in_threadpool(gate.seen_unenrolled)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Copilot Studio gate records are currently unavailable.",
+        ) from exc
     return {"not_enrolled": rows}

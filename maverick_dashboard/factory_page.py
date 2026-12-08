@@ -138,7 +138,10 @@ async def factory_list(request: Request) -> HTMLResponse:
             release.settle_all()
             return [views.summary_view(r) for r in store.list_agents()]
 
-        agents = await run_in_threadpool(load)
+        try:
+            agents = await run_in_threadpool(load)
+        except Exception as exc:
+            raise _fail(exc) from exc
     return page(request, "factory.html", agents=agents, status=await run_in_threadpool(status_view))
 
 
@@ -191,7 +194,10 @@ async def api_agents(request: Request) -> dict:
         release.settle_all()
         return [views.summary_view(r) for r in store.list_agents()]
 
-    return {"agents": await run_in_threadpool(load)}
+    try:
+        return {"agents": await run_in_threadpool(load)}
+    except Exception as exc:
+        raise _fail(exc) from exc
 
 
 _DRAFT_WINDOW_SECONDS = 600.0

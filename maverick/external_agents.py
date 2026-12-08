@@ -1504,7 +1504,7 @@ def _entry_from_agent(agent) -> dict:
         "not_before": agent.not_before,
         "expires_at": agent.expires_at,
         "revoked": agent.revoked,
-        **({"allow_legacy_signatures": False} if not agent.allow_legacy_signatures else {}),
+        "allow_legacy_signatures": bool(agent.allow_legacy_signatures),
     }
 
 
@@ -1776,7 +1776,8 @@ def _require_live_start_authority(agent_id: str, halt_world_factory, *, refresh:
     if meta.get("contained"):
         raise ExternalAgentsError("denied: agent is contained pending review")
     cap = decision.agent.max_dollars if decision.agent else None
-    if cap is not None and _period_spent(meta) > cap:
+    spent = _period_spent(meta)
+    if cap is not None and ((cap > 0 and spent >= cap) or spent > cap):
         period = ("this month's" if meta.get("period") == "monthly" else "cumulative")
         raise ExternalAgentsError(
             f"denied: {period} reported spend exceeds the ${cap:,.2f} ceiling"
@@ -2284,7 +2285,8 @@ def _screen_admission(
                                 "agent has a trust entry but no enrollment"),
                 None, decision, req_risk)
     cap = decision.agent.max_dollars if decision.agent else None
-    if cap is not None and _period_spent(meta) > cap:
+    spent = _period_spent(meta)
+    if cap is not None and ((cap > 0 and spent >= cap) or spent > cap):
         period = ("this month's" if meta.get("period") == "monthly"
                   else "cumulative")
         return (_deny_and_count(
@@ -2571,6 +2573,7 @@ def approval_status(
 ) -> dict:
     """Poll endpoint for a parked ``screen`` approval: the external agent
     holds its action until the human decides in the dashboard queue."""
+    from .agent_trust import decide_inbound
     from .approval_cards import (
         ApprovalCardError,
         decode_approval_detail,
@@ -2579,10 +2582,17 @@ def approval_status(
     )
     from .world_model import open_world
 
+    if not enabled():
+        raise ExternalAgentsError("external agents plane is disabled")
     if _emergency_stop_on(world_factory):
         raise ExternalAgentsError("denied: the emergency stop is on; nothing is allowed until an administrator lifts it")
+    decision = decide_inbound(agent_id, enforced=True)
+    if not decision.allowed:
+        raise ExternalAgentsError(f"denied: {decision.reason}")
     meta = _load_sidecar().get(agent_id)
-    if meta is not None and meta.get("contained"):
+    if meta is None:
+        raise ExternalAgentsError(f"agent {agent_id!r} has a trust entry but no enrollment")
+    if meta.get("contained"):
         raise ExternalAgentsError("denied: agent is contained pending review")
     approval = (world_factory or open_world)().get_approval(int(approval_id))
     requester = f"agent:{agent_id}"

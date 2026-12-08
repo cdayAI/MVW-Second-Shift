@@ -232,6 +232,12 @@ def _sign_in(token_url: str, *, client_id: str, client_secret: str, refresh_toke
     if (not isinstance(token, str) or not _TOKEN_TEXT.fullmatch(token)
             or (kind is not None and str(kind).lower() != "bearer")):
         raise WatchError("Workday's sign-in answer held no usable token, so the check did not run.")
+    rotated = answer.get("refresh_token")
+    if isinstance(rotated, str) and rotated and rotated != refresh_token:
+        import logging
+        logging.getLogger("maverick.agent_watch_workday").warning(
+            "Workday returned a rotated refresh token; update the configured refresh_token_env before the next check."
+        )
     return token
 
 

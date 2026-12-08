@@ -320,7 +320,10 @@
         var b = E('button', 'btn btn--primary', 'Submit for release'); b.type = 'button'; b.id = 'fx-submit'; b.style.marginTop = 'var(--space-2)';
         b.addEventListener('click', async function () {
           if (!(await window.mvConfirm('Submit version ' + t.number + ' of ' + agent.name + ' for release? A different person has to approve it on the Approvals page. You cannot change it while it waits.', { okText: 'Submit for release' }))) return;
-          act('POST', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/versions/' + t.number + '/submit', {}, 'submit the version', 'Submitted. It now waits for approval.');
+          b.disabled = true;
+          try {
+            await act('POST', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/versions/' + t.number + '/submit', {}, 'submit the version', 'Submitted. It now waits for approval.');
+          } finally { if (b.isConnected) b.disabled = false; }
         });
         box.appendChild(b);
       }
@@ -339,7 +342,10 @@
         var r = E('button', 'btn btn--ghost btn--danger', 'Retire this agent'); r.type = 'button'; r.id = 'fx-retire'; r.style.marginTop = 'var(--space-2)';
         r.addEventListener('click', async function () {
           if (!(await window.mvConfirm('Retire ' + agent.name + '? It is removed from the outside agents, so its access keys stop working straight away.', { okText: 'Retire', danger: true }))) return;
-          act('POST', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/retire', {}, 'retire the agent', 'The agent is retired.');
+          r.disabled = true;
+          try {
+            await act('POST', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/retire', {}, 'retire the agent', 'The agent is retired.');
+          } finally { if (r.isConnected) r.disabled = false; }
         });
         box.appendChild(r);
       }
@@ -382,7 +388,10 @@
         del.setAttribute('aria-label', 'Remove test case ' + c.name);
         del.addEventListener('click', async function () {
           if (!(await window.mvConfirm('Remove the test case "' + c.name + '"? The tests will need to run again.', { okText: 'Remove', danger: true }))) return;
-          act('DELETE', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/cases/' + encodeURIComponent(c.id), undefined, 'remove the test case', 'Test case removed.');
+          del.disabled = true;
+          try {
+            await act('DELETE', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/cases/' + encodeURIComponent(c.id), undefined, 'remove the test case', 'Test case removed.');
+          } finally { if (del.isConnected) del.disabled = false; }
         });
         row.appendChild(edit); row.appendChild(document.createTextNode(' ')); row.appendChild(del);
       }
@@ -428,8 +437,12 @@
         return { kind: row.querySelector('select').value, value: row.querySelector('input').value };
       }) };
       var base = '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/cases';
-      var editing = CASE.editing; CASE.editing = null;
-      await act(editing ? 'PUT' : 'POST', editing ? base + '/' + encodeURIComponent(editing.id) : base, body, 'save the test case', 'Test case saved.');
+      var editing = CASE.editing;
+      save.disabled = true;
+      try {
+        var out = await act(editing ? 'PUT' : 'POST', editing ? base + '/' + encodeURIComponent(editing.id) : base, body, 'save the test case', 'Test case saved.');
+        if (out) CASE.editing = null;
+      } finally { if (save.isConnected) save.disabled = false; }
     };
   }
 
@@ -439,8 +452,11 @@
     var running = tests && tests.status === 'running';
     if (perms.build && (t.state === 'draft' || t.state === 'tested')) {
       var run = E('button', 'btn btn--primary', running ? 'Tests are running…' : 'Run tests'); run.type = 'button'; run.id = 'fx-run-tests'; run.disabled = !!running || !status.ready;
-      run.addEventListener('click', function () {
-        act('POST', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/versions/' + t.number + '/tests', {}, 'start the tests', 'The tests have started.');
+      run.addEventListener('click', async function () {
+        run.disabled = true;
+        try {
+          await act('POST', '/api/v1/factory/agents/' + encodeURIComponent(agent.id) + '/versions/' + t.number + '/tests', {}, 'start the tests', 'The tests have started.');
+        } finally { if (run.isConnected) run.disabled = !!(tip().tests && tip().tests.status === 'running') || !status.ready; }
       });
       box.appendChild(run);
       var limits = E('p', 'muted', 'Each case runs through the agent with the real model. A run is limited to ' + status.max_test_cases + ' cases, ' + status.max_case_seconds + ' seconds a case, ' +

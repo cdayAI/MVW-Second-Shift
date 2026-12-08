@@ -14,9 +14,9 @@ import secrets
 import stat
 import time
 from functools import partial
-from typing import NoReturn
+from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
@@ -948,7 +948,10 @@ def external_agents_list(request: Request) -> dict:
     require_page_permission(request, "/external-agents")
     from maverick import external_agents as xa
 
-    agents = xa.roster()
+    try:
+        agents = xa.roster()
+    except xa.ExternalAgentsDependencyError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     return {"enabled": xa.enabled(), "status": xa.status(rows=agents), "agents": agents}
 
 
@@ -1179,9 +1182,19 @@ async def external_agent_reset_budget(request: Request, agent_id: str) -> dict:
     Lifetime totals are preserved — this changes what counts against the
     cap, never what was historically reported."""
     require_permission(request, "admin")
+    step_up.require_recent_mfa(request, "remove_spending_limit")
     from maverick import external_agents as xa
+    from maverick.audit import AuditRefused
 
-    if not xa.reset_budget(agent_id, reset_by=caller_principal(request) or "admin"):
+    from .trust_page_api import _UNRECORDED
+
+    try:
+        reset_ok = xa.reset_budget(agent_id, reset_by=caller_principal(request) or "admin")
+    except AuditRefused as e:
+        raise HTTPException(status_code=503, detail=_UNRECORDED) from e
+    except xa.ExternalAgentsDependencyError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    if not reset_ok:
         raise HTTPException(status_code=404, detail=f"agent {agent_id!r} is not enrolled")
     return {"ok": True, "id": agent_id}
 
@@ -1249,6 +1262,7 @@ async def external_agent_mint(
     from maverick import external_agents as xa
 
     mint_authority = _credential_mint_authority(request, agent_id, payload.surface)
+    step_up.require_recent_mfa(request, "rotate_keys")
     try:
         issuance = await run_in_threadpool(
             xa.issue_credential, agent_id, payload.surface,
@@ -1297,6 +1311,7 @@ def external_agent_credential_recover(
     _require_same_origin(request)
     with single_read(fresh=True):
         mint_authority = _credential_mint_authority(request, agent_id, payload.surface)
+        step_up.require_recent_mfa(request, "rotate_keys")
         try:
             issuance = xa.recover_credential_issuance(
                 agent_id, payload.surface, payload.issuance_id, mint_authority=mint_authority,
@@ -1335,6 +1350,8 @@ async def external_agent_unenroll(request: Request, agent_id: str) -> None:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except (AuditRefused, ChangeNotRecorded) as e:
         raise HTTPException(status_code=503, detail=_UNRECORDED) from e
+    except xa.ExternalAgentsDependencyError as e:
+        raise HTTPException(status_code=503, detail=_UNSAVED) from e
     except OSError as e:
         raise HTTPException(status_code=503, detail=_UNSAVED) from e
     if not removed:
@@ -1431,7 +1448,7 @@ async def _decision_payload(request: Request) -> dict:
         return {}
     try:
         payload = await request.json()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise HTTPException(status_code=422, detail="the decision details could not be read") from None
     return payload if isinstance(payload, dict) else {}
 
@@ -1577,7 +1594,7 @@ def _decide_approval(request: Request, approval_id: int, payload: dict, status: 
         },
     },
 )
-async def approve_approval(request: Request, approval_id: int) -> Response:
+async def approve_approval(request: Request, approval_id: Annotated[int, Path(ge=1, le=2**63 - 1)]) -> Response:
     """Record an approval vote; once the required quorum of distinct approvers is
     met the polling consent path proceeds (N-of-M dual control).
 
@@ -1611,7 +1628,7 @@ async def approve_approval(request: Request, approval_id: int) -> Response:
         },
     },
 )
-async def deny_approval(request: Request, approval_id: int) -> Response:
+async def deny_approval(request: Request, approval_id: Annotated[int, Path(ge=1, le=2**63 - 1)]) -> Response:
     """Deny a parked action (a single deny rejects it); the polling consent path
     then refuses it. An optional JSON ``reason`` is saved with the vote for audit."""
     from .approval_authority import require_approval_authority
@@ -1622,7 +1639,7 @@ async def deny_approval(request: Request, approval_id: int) -> Response:
 
 
 @router.get("/approvals/{approval_id}/state")
-def approval_state(request: Request, approval_id: int) -> dict:
+def approval_state(request: Request, approval_id: Annotated[int, Path(ge=1, le=2**63 - 1)]) -> dict:
     """N-of-M quorum progress for an approval (status, approvers so far vs.
     required) — the approver's view of an in-flight multi-party decision."""
     require_permission(request, "approve")

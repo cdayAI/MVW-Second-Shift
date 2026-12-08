@@ -644,8 +644,9 @@ def _finish_delivery(world: Any, row: dict, stamp: float, result: tuple,
 
 def _send_claimed(world: Any, row: dict, stamp: float, transport: Callable[..., tuple] | None,
                   rng: Callable[[], float], *, effect_guard: Callable[[], None] | None = None) -> dict:
+    from .egress_guard import _denied as egress_denied
     from .enterprise import enterprise_egress_denial
-    from .webhooks import _post_result, build_headers
+    from .webhooks import NotSent, _post_result, build_headers
 
     exhausted = False
     entered_transport = False
@@ -658,8 +659,9 @@ def _send_claimed(world: Any, row: dict, stamp: float, transport: Callable[..., 
         body = str(text).encode("utf-8")
         source, secret = _send_source(row, world)
         headers = build_headers(body, row["event_type"], secret, event_id=row["event_id"])
-        if enterprise_egress_denial(row["url"], tool="webhook") is not None:
-            result = (None, 0, "", "blocked by the enterprise egress lock")
+        egress_reason = enterprise_egress_denial(row["url"], tool="webhook") or egress_denied(row["url"])
+        if egress_reason is not None:
+            result = (None, 0, "", NotSent(egress_reason))
             exhausted = True
         else:
             if _send_source(row, world)[0] != source:

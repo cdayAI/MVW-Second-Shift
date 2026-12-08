@@ -811,7 +811,7 @@ def _permission_denied(request: Request, permission: str, *, installation: bool 
         return HTTPException(
             status_code=403,
             detail="This API key does not have a scope that allows this. "
-                   "Create a key with the scope you need on your account page.",
+                   "Ask an administrator for a key with the scope you need.",
         )
     from .access_explanations import denial
     return HTTPException(status_code=403, detail=denial(request, permission, installation=installation))

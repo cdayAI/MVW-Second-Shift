@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
-from .auth import caller_principal, require_permission
+from .auth import caller_principal, require_global_permission, require_permission
 
 router = APIRouter(prefix="/api/v1")
 
@@ -36,11 +36,17 @@ def _require_governance_on() -> None:
 async def _call(work):
     """Run one platform-check call off the event loop, turning an unreadable record into a plain HTTP answer."""
     from maverick.agent_watch import AgentWatchStoreError
+    from maverick.audit import AuditRefused
 
     try:
         return await run_in_threadpool(work)
     except AgentWatchStoreError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AuditRefused as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="This could not be recorded in the activity log right now, so the check stopped.",
+        ) from exc
 
 
 def _overview() -> dict:
@@ -61,6 +67,7 @@ async def watch_status(request: Request) -> dict:
 async def watch_sync(request: Request) -> dict:
     """Ask every configured platform for its agents now and return the summary (admin)."""
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     _require_governance_on()
     from maverick import agent_watch
 
@@ -74,6 +81,7 @@ class ConnectionTestIn(BaseModel):
 @router.post("/agent-watch/{platform}/test")
 async def watch_connection_test(request: Request, platform: str, body: ConnectionTestIn) -> dict:
     require_permission(request, "admin")
+    require_global_permission(request, "admin")
     from .app import _require_same_origin
 
     _require_same_origin(request)
