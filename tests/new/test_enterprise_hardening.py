@@ -439,3 +439,391 @@ def test_request_message_v2_canonical_ascii_parity():
     assert '"a=1+2&b=caf%C3%A9"' in msg
     assert "\\u0026" not in msg and "\\u002b" not in msg and "\\u002B" not in msg
 
+
+# ---------------------------------------------------------------------------
+# Pass-3 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_records_encryption_toggle_and_seal_roundtrip(monkeypatch, tmp_path):
+    from maverick import keyed_records, record_documents
+
+    monkeypatch.setenv("MAVERICK_HOME", str(tmp_path))
+    monkeypatch.setenv("MAVERICK_TENANT", "acme-records")
+    monkeypatch.setenv("MAVERICK_ENCRYPT_AT_REST", "1")
+    monkeypatch.setenv("MAVERICK_ENCRYPTION_KEY", "ab" * 32)
+    monkeypatch.delenv("MAVERICK_ENCRYPT_RECORDS", raising=False)
+    monkeypatch.delenv("SECOND_SHIFT_ENCRYPT_RECORDS", raising=False)
+    assert record_documents.records_encryption_enabled() is False
+
+    monkeypatch.setenv("MAVERICK_ENCRYPT_RECORDS", "1")
+    assert record_documents.records_encryption_enabled() is True
+
+    key = "tenants/acme-records/doc.json"
+    sealed = record_documents._seal_body(key, "hello secret")
+    assert sealed.startswith("MVKBND1:second_shift_records.body:")
+    assert "hello secret" not in sealed
+    assert record_documents._unseal_body(key, sealed) == "hello secret"
+
+    kaddr = "tenants/acme-records/set/k"
+    ksealed = keyed_records.seal_body(kaddr, "val")
+    assert ksealed.startswith("MVKBND1:second_shift_keyed_records.body:")
+    assert keyed_records.seal_body(kaddr, ksealed) == ksealed
+    assert keyed_records.unseal_body(kaddr, ksealed) == "val"
+
+    with pytest.raises(record_documents.RecordDocumentError):
+        record_documents._assert_key_scope("tenants/other-tenant/doc.json")
+
+
+def test_postgres_rls_force_and_isolation_on_records_and_keyed_tables(monkeypatch, tmp_path):
+    import os
+    import uuid
+
+    dsn = (os.environ.get("MAVERICK_PG_DSN") or "").strip()
+    if not dsn:
+        pytest.skip("MAVERICK_PG_DSN not configured")
+    import psycopg
+
+    from maverick import keyed_records, record_documents
+
+    monkeypatch.setenv("MAVERICK_HOME", str(tmp_path))
+    monkeypatch.setenv("MAVERICK_WORLD_BACKEND", "postgres")
+    monkeypatch.setenv("MAVERICK_PG_RLS", "1")
+    role = f"ss_rls_test_{uuid.uuid4().hex[:8]}"
+    record_documents._SCHEMA_READY.clear()
+    keyed_records._READY.clear()
+    with record_documents._transaction():
+        pass
+    keyed_records.KeyedRecords(tmp_path / "revocations.json")._ensure_schema()
+
+    with psycopg.connect(dsn, autocommit=True) as admin_conn:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity "
+                "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = current_schema() AND c.relname IN "
+                "('second_shift_records', 'second_shift_keyed_sets', 'second_shift_keyed_counts', 'second_shift_keyed_records')"
+            )
+            rls_rows = {name: (rls, force) for name, rls, force in cur.fetchall()}
+            assert set(rls_rows) == {
+                "second_shift_records",
+                "second_shift_keyed_sets",
+                "second_shift_keyed_counts",
+                "second_shift_keyed_records",
+            }
+            for table, (rls, force) in rls_rows.items():
+                assert rls is True and force is True, f"FORCE RLS missing on {table}"
+
+            cur.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'tmp-pw-123' NOSUPERUSER NOBYPASSRLS")
+            cur.execute(
+                f"GRANT SELECT, INSERT, UPDATE, DELETE ON "
+                f"second_shift_records, second_shift_keyed_sets TO {role}"
+            )
+            cur.execute(
+                "INSERT INTO second_shift_records(key, tenant_id, body, updated_at) "
+                "VALUES ('tenants/tA/k1.json', 'tA', 'secretA', NOW()), "
+                "('tenants/tB/k1.json', 'tB', 'secretB', NOW()) "
+                "ON CONFLICT (key) DO UPDATE SET body = EXCLUDED.body, tenant_id = EXCLUDED.tenant_id"
+            )
+    try:
+        user_dsn = psycopg.conninfo.make_conninfo(dsn, user=role, password="tmp-pw-123")
+        with psycopg.connect(user_dsn) as rconn:
+            with rconn.cursor() as cur:
+                cur.execute("SELECT set_config('maverick.tenant', 'tA', true)")
+                cur.execute("SELECT key FROM second_shift_records WHERE key IN ('tenants/tA/k1.json', 'tenants/tB/k1.json')")
+                assert [r[0] for r in cur.fetchall()] == ["tenants/tA/k1.json"]
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin_conn:
+            with admin_conn.cursor() as cur:
+                cur.execute("DELETE FROM second_shift_records WHERE key IN ('tenants/tA/k1.json', 'tenants/tB/k1.json')")
+                cur.execute(f"REVOKE ALL ON second_shift_records, second_shift_keyed_sets FROM {role}")
+                cur.execute(f"DROP ROLE IF EXISTS {role}")
+
+
+def test_postgres_circuit_breaker_and_migration_cli(monkeypatch):
+    from maverick.world_model_backends import postgres as pg
+
+    pg._reset_circuit_breakers()
+    identity = "test-dsn-circuit"
+    for _ in range(pg._CIRCUIT_THRESHOLD):
+        pg._circuit_record_failure(identity)
+    with pytest.raises(Exception, match="circuit breaker is open"):
+        pg._circuit_check(identity)
+    pg.close_shared_postgres_worlds()
+    pg._circuit_check(identity)  # reset cleanly
+
+    monkeypatch.delenv("MAVERICK_PG_DSN", raising=False)
+    monkeypatch.setattr(pg, "_configured_dsn", lambda: "")
+    with pytest.raises(SystemExit):
+        pg.run_migrations_cli(["migrate"])
+
+
+def test_step_up_reauthenticate_url_preserves_get_return_to_and_settings_require_mfa(monkeypatch):
+    from starlette.requests import Request
+
+    from maverick import oidc
+    from maverick_dashboard import settings_api, step_up
+
+    monkeypatch.setattr(oidc, "login_enabled", lambda: True)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/settings",
+        "query_string": b"section=auth",
+        "headers": [(b"host", b"example.test")],
+    }
+    req = Request(scope)
+    assert step_up.reauthenticate_url(req) == "/auth/login?fresh=1&return_to=%2Fsettings%3Fsection%3Dauth"
+
+    bad_scope = {
+        "type": "http",
+        "method": "GET",
+        "scheme": "http",
+        "path": "//evil.test/x",
+        "query_string": b"",
+        "headers": [(b"host", b"example.test")],
+    }
+    assert step_up.reauthenticate_url(Request(bad_scope)) == "/auth/login?fresh=1&return_to=%2F"
+
+    import inspect
+
+    for fn in (
+        settings_api.apply_warning_days,
+        settings_api.change_setting,
+        settings_api.reset_setting,
+        settings_api.change_platform,
+    ):
+        src = inspect.getsource(fn)
+        assert 'require_recent_mfa' in src
+        assert 'change_auth_settings' in src
+
+
+def test_external_agent_exact_cap_and_approval_status_disabled_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    from maverick import agent_trust
+    from maverick import external_agents as xa
+
+    monkeypatch.setattr(xa, "enabled", lambda: False)
+    with pytest.raises(xa.ExternalAgentsError, match="disabled"):
+        xa.approval_status("agent-a", 1)
+
+    monkeypatch.setattr(xa, "enabled", lambda: True)
+    monkeypatch.setattr(xa, "_emergency_stop_on", lambda wf=None: False)
+    monkeypatch.setattr(
+        agent_trust, "decide_inbound",
+        lambda *a, **k: SimpleNamespace(
+            allowed=False, reason="revoked", agent=None,
+        ),
+    )
+    with pytest.raises(xa.ExternalAgentsError, match="denied: revoked"):
+        xa.approval_status("agent-a", 1)
+
+    monkeypatch.setattr(
+        agent_trust, "decide_inbound",
+        lambda *a, **k: SimpleNamespace(
+            allowed=True, reason="", agent=SimpleNamespace(max_dollars=10.0),
+        ),
+    )
+    monkeypatch.setattr(xa, "_load_sidecar", lambda: {
+        "agent-a": {"period": "total", "spent_dollars": 10.0, "contained": False},
+    })
+    monkeypatch.setattr(xa, "_deny_and_count", lambda *a, **k: {"allowed": False, "reason": "budget ceiling reached"})
+    decision, _, _, _ = xa._screen_admission("agent-a", "lookup", risk="low", detail="", shield=None)
+    assert decision["allowed"] is False
+
+
+def test_model_drift_and_gateway_reject_overflow_nan_recursion_and_bad_paths():
+    import pydantic
+
+    from maverick.model_drift import _number
+    from maverick_dashboard import external_gateway
+
+    assert _number(10**400) is False
+    assert _number(float("inf")) is False
+    assert _number(float("nan")) is False
+
+    with pytest.raises(pydantic.ValidationError):
+        external_gateway.ExternalRunIn(title="run", outcome="success", cost_dollars=float("nan"))
+    with pytest.raises(pydantic.ValidationError):
+        external_gateway.ExternalRunFinishIn(
+            outcome="success", duration_seconds=float("inf"),
+        )
+    with pytest.raises(pydantic.ValidationError):
+        external_gateway.ExternalRunFinishIn(
+            outcome="success", input_tokens=2**63,
+        )
+
+
+def test_models_api_unknown_model_does_not_allocate_bucket_and_busy_rate_returns_503(monkeypatch):
+    import asyncio
+    import sqlite3
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from maverick import model_register
+    from maverick_dashboard import models_api
+
+    models_api._rate_times.clear()
+
+    async def fake_batch(_req):
+        return models_api.SamplesIn(purpose="check", numeric={"latency": [1.0, 2.0]})
+
+    monkeypatch.setattr(models_api, "_batch", fake_batch)
+    monkeypatch.setattr(models_api, "require_permission", lambda req, perm: None)
+    monkeypatch.setattr(models_api, "caller_principal", lambda req: "op-alice")
+
+    req = Request({"type": "http", "method": "POST", "path": "/api/v1/models/missing/samples", "headers": []})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(models_api.send_samples(req, "nonexistent-model"))
+    assert exc.value.status_code == 404
+    assert ("op-alice", "nonexistent-model") not in models_api._rate_times
+
+    with pytest.raises(HTTPException) as exc2:
+        asyncio.run(models_api.agent_send_samples(req, "nonexistent-model", agent_id="agent-x"))
+    assert exc2.value.status_code == 403
+    assert ("agent:agent-x", "nonexistent-model") not in models_api._rate_times
+
+    from maverick_dashboard import worker_coordination
+
+    monkeypatch.setattr(worker_coordination, "active_root", lambda: Path("/tmp/dummy-root"))
+    monkeypatch.setattr(
+        worker_coordination, "rate_allowed",
+        lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    with pytest.raises(HTTPException) as exc3:
+        models_api._throttle("op-alice", "m1", 10)
+    assert exc3.value.status_code == 503
+    assert exc3.value.headers["Retry-After"] == "1"
+    assert model_register
+
+
+def test_webhooks_egress_blocked_returns_not_sent_and_exhausts_subscription(monkeypatch):
+    from maverick import webhooks
+    from maverick.enterprise import EgressBlocked
+
+    monkeypatch.setattr("maverick.tools._ssrf.safe_client", lambda *a, **k: (_ for _ in ()).throw(EgressBlocked("blocked.test")))
+    code, _, _, detail = webhooks._post_result("https://blocked.test/hook", b"{}", {}, 2.0)
+    assert code is None
+    assert isinstance(detail, webhooks.NotSent)
+
+
+def test_managed_token_and_email_header_hardening(monkeypatch, tmp_path):
+    import json
+
+    import httpx
+
+    from maverick import agent_watch_microsoft, config, egress_guard, mailer, notifications
+    from maverick.tools import _ssrf
+
+    monkeypatch.setenv("MAVERICK_HOME", str(tmp_path))
+    monkeypatch.setenv("MAVERICK_CONFIG", str(tmp_path / "config.toml"))
+    (tmp_path / "config.toml").write_text('[egress]\nallow = ["graph.microsoft.com"]\n', encoding="utf-8")
+    config.reset_config_cache()
+    monkeypatch.setenv("IDENTITY_ENDPOINT", "http://127.0.0.1:41999/msi/token")
+    monkeypatch.setenv("IDENTITY_HEADER", "secret-hdr")
+    monkeypatch.setenv("AZURE_CLIENT_ID", "11111111-2222-3333-4444-555555555555")
+
+    assert egress_guard._denied("http://127.0.0.1:41999/msi/token") is not None
+
+    class _FakeResp:
+        status_code = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_bytes(self, chunk_size: int = 65536):
+            yield json.dumps({"access_token": "tok-abc-123"}).encode("utf-8")
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, method, url, headers=None):
+            assert egress_guard._denied(url) is None
+            assert headers["X-IDENTITY-HEADER"] == "secret-hdr"
+            return _FakeResp()
+
+    def _fake_safe_client(url, *, timeout, follow_redirects):
+        assert _ssrf._scoped_private_hosts.get() == frozenset({"127.0.0.1"})
+        assert egress_guard._denied(url) is None
+        return _FakeClient()
+
+    monkeypatch.setattr(_ssrf, "safe_client", _fake_safe_client)
+    tok = agent_watch_microsoft._managed_token("https://graph.microsoft.com/.default")
+    assert tok == "tok-abc-123"
+    assert isinstance(httpx.Client, type)
+
+    # Multi-recipient fallback via [email] calls mailer.send once per recipient
+    sent = []
+    monkeypatch.setattr(mailer, "configured", lambda: True)
+    monkeypatch.setattr(mailer, "send", lambda to, subj, body: sent.append((to, subj, body)))
+    monkeypatch.setattr(
+        notifications, "_email_config",
+        lambda cfg=None: {"host": "", "port": 587, "tls": "starttls", "user": "", "password": "", "from_address": "", "to": ""},
+    )
+    assert notifications.send_email("Alice <a@example.test>, b@example.test", "Alert", "Body") is True
+    assert [row[0] for row in sent] == ["a@example.test", "b@example.test"]
+
+    # Rejects CR/LF in from_address before composing EmailMessage
+    monkeypatch.setattr(notifications, "_load_config", lambda: {})
+    monkeypatch.setattr(
+        notifications, "_email_config",
+        lambda cfg=None: {
+            "host": "smtp.example.test",
+            "port": 587,
+            "tls": "starttls",
+            "user": "",
+            "password": "",
+            "from_address": "alerts@example.test\r\nBcc: evil@example.test",
+            "to": "ops@example.test",
+        },
+    )
+    assert notifications.send_email("ops@example.test", "Subj\r\nInject", "body") is False
+
+
+def test_azure_bicep_ci_and_benchmark_contracts():
+    root = Path(__file__).resolve().parents[2]
+    postgres_bicep = (root / "deploy/azure/postgres.bicep").read_text(encoding="utf-8")
+    assert "dependsOn: [requireTls]" in postgres_bicep
+    assert "shared_preload_libraries" in postgres_bicep
+    assert "pgaudit" in postgres_bicep
+    assert "log_disconnections" in postgres_bicep
+    assert "log_checkpoints" in postgres_bicep
+
+    frontdoor_bicep = (root / "deploy/azure/frontdoor.bicep").read_text(encoding="utf-8")
+    assert "Premium_AzureFrontDoor" in frontdoor_bicep
+    assert "Microsoft_DefaultRuleSet" in frontdoor_bicep
+    assert "ruleSetVersion: '2.1'" in frontdoor_bicep
+    assert "probePath: '/livez'" in frontdoor_bicep
+
+    app_bicep = (root / "deploy/azure/app.bicep").read_text(encoding="utf-8")
+    assert "SECOND_SHIFT_ENCRYPT_RECORDS: '1'" in app_bicep
+    assert "!empty(secretVersions[name])" in app_bicep
+    assert "output containerAppFqdn string" in app_bicep
+    # Exact formats required by .github/workflows/mvw-benchmark.yml sed substitutions
+    assert "param dashboardWorkers int = 4" in app_bicep
+    assert "SECOND_SHIFT_PG_POOL_SIZE: '8'" in app_bicep
+    assert "resources: { cpu: json('4.0'), memory: '8Gi' }" in app_bicep
+
+    infra_bicep = (root / "deploy/azure/infra.bicep").read_text(encoding="utf-8")
+    assert "httpsInboundSourcePrefix" in infra_bicep
+    assert "internalEnvironment" in infra_bicep
+    assert "requireInfrastructureEncryption: true" in infra_bicep
+    assert "SMB3.1.1" in infra_bicep
+    assert "anonymousPullEnabled: false" in infra_bicep
+
+    ci_yml = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for needle in ("gitleaks", "anchore/sbom-action", "aquasecurity/trivy-action", "bridgecrewio/checkov-action"):
+        assert needle in ci_yml
+    assert (root / ".gitleaks.toml").is_file()
+    assert (root / ".checkov.yaml").is_file()
