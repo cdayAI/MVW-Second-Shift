@@ -1,5 +1,6 @@
 [kms]
 provider = "azure"
+dek_cache_ttl = 300
 
 [governed_records]
 # Share the named-record pool by matching SECOND_SHIFT_PG_POOL_SIZE in app.bicep.

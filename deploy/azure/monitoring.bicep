@@ -3,6 +3,9 @@ param prefix string
 @description('Email address that receives Azure monitoring alerts for Second Shift.')
 @minLength(3)
 param operatorEmail string
+@secure()
+@description('Optional HTTPS webhook URI (such as PagerDuty, Opsgenie, or a SIEM receiver) added to the action group.')
+param webhookUrl string = ''
 
 var suffix = uniqueString(resourceGroup().id, prefix)
 
@@ -38,6 +41,9 @@ resource operators 'Microsoft.Insights/actionGroups@2023-01-01' = {
     enabled: true
     groupShortName: 'SecondShift'
     emailReceivers: [{ name: 'Second Shift operator', emailAddress: operatorEmail, useCommonAlertSchema: true }]
+    webhookReceivers: empty(webhookUrl) ? [] : [
+      { name: 'Second Shift on-call webhook', serviceUri: webhookUrl, useCommonAlertSchema: true }
+    ]
   }
 }
 
@@ -45,15 +51,42 @@ var noDimensions = []
 var metricRules = [
   // https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-app-containerapps-metrics
   {
-    key: 'app-restarting'
-    description: 'Second Shift has restarted. Review container system logs and check readiness.'
+    key: 'app-no-replicas'
+    description: 'Second Shift has zero running replicas. Check Container Apps revision health immediately.'
     scope: app.id
     metricNamespace: 'Microsoft.App/containerApps'
-    metric: 'RestartCount'
-    aggregation: 'Maximum'
-    threshold: 0
+    metric: 'Replicas'
+    aggregation: 'Minimum'
+    operator: 'LessThan'
+    threshold: 1
     window: 'PT5M'
     frequency: 'PT1M'
+    dimensions: noDimensions
+  }
+  {
+    key: 'app-cpu-high'
+    description: 'Second Shift container CPU exceeded 85% of its 4 vCPU allocation over 15 minutes.'
+    scope: app.id
+    metricNamespace: 'Microsoft.App/containerApps'
+    metric: 'UsageNanoCores'
+    aggregation: 'Average'
+    operator: 'GreaterThan'
+    threshold: 3400000000
+    window: 'PT15M'
+    frequency: 'PT5M'
+    dimensions: noDimensions
+  }
+  {
+    key: 'app-memory-high'
+    description: 'Second Shift container working set exceeded 85% of its 8 GiB memory limit.'
+    scope: app.id
+    metricNamespace: 'Microsoft.App/containerApps'
+    metric: 'WorkingSetBytes'
+    aggregation: 'Average'
+    operator: 'GreaterThan'
+    threshold: 7301444403
+    window: 'PT15M'
+    frequency: 'PT5M'
     dimensions: noDimensions
   }
   {
@@ -63,6 +96,7 @@ var metricRules = [
     metricNamespace: 'Microsoft.App/containerApps'
     metric: 'Requests'
     aggregation: 'Total'
+    operator: 'GreaterThan'
     threshold: 10
     window: 'PT5M'
     frequency: 'PT1M'
@@ -76,6 +110,7 @@ var metricRules = [
     metricNamespace: 'Microsoft.DBforPostgreSQL/flexibleServers'
     metric: 'cpu_percent'
     aggregation: 'Average'
+    operator: 'GreaterThan'
     threshold: 80
     window: 'PT15M'
     frequency: 'PT5M'
@@ -88,6 +123,7 @@ var metricRules = [
     metricNamespace: 'Microsoft.DBforPostgreSQL/flexibleServers'
     metric: 'storage_percent'
     aggregation: 'Maximum'
+    operator: 'GreaterThan'
     threshold: 80
     window: 'PT15M'
     frequency: 'PT5M'
@@ -100,6 +136,7 @@ var metricRules = [
     metricNamespace: 'Microsoft.DBforPostgreSQL/flexibleServers'
     metric: 'connections_failed'
     aggregation: 'Total'
+    operator: 'GreaterThan'
     threshold: 5
     window: 'PT5M'
     frequency: 'PT1M'
@@ -116,6 +153,7 @@ var metricRules = [
     metricNamespace: 'Microsoft.Storage/storageAccounts/fileServices'
     metric: 'FileCapacity'
     aggregation: 'Average'
+    operator: 'GreaterThan'
     threshold: 0
     window: 'PT1H'
     frequency: 'PT15M'
@@ -146,7 +184,7 @@ resource metrics 'Microsoft.Insights/metricAlerts@2018-03-01' = [
           metricNamespace: rule.metricNamespace
           timeAggregation: rule.aggregation
           dimensions: rule.dimensions
-          operator: 'GreaterThan'
+          operator: rule.operator
           threshold: rule.metric == 'FileCapacity' ? ((share.properties.shareQuota ?? 100) * 1073741824 * 80 / 100) : rule.threshold
         }]
       }
@@ -159,6 +197,13 @@ resource metrics 'Microsoft.Insights/metricAlerts@2018-03-01' = [
 var systemLogs = 'ContainerAppSystemLogs_CL | where ContainerAppName_s == "${prefix}"'
 var appLogs = 'ContainerAppConsoleLogs_CL | where ContainerAppName_s == "${prefix}"'
 var logRules = [
+  {
+    key: 'app-restarting'
+    title: 'Second Shift container restarted or ran out of memory'
+    description: 'A Second Shift container terminated unexpectedly (OOMKilled, BackOff, or crash). Review container system logs.'
+    query: '${systemLogs} | where Reason_s in ("BackOff", "OOMKilled", "ContainerTerminated", "CrashLoopBackOff") or Log_s has_any ("OOMKilled", "BackOff", "ContainerTerminated")'
+    threshold: 0
+  }
   {
     key: 'app-not-ready'
     title: 'Second Shift is not ready'
@@ -187,6 +232,13 @@ var logRules = [
     query: '${appLogs} | where Log_s contains "audit: live file is unavailable" or Log_s contains "audit: strict signed write" or Log_s contains "audit: write failed" or Log_s contains "audit write failed" or Log_s contains "audit signer: write failed"'
     threshold: 0
   }
+  {
+    key: 'keyvault-failures'
+    title: 'Key Vault operations failed'
+    description: 'Azure Key Vault returned 403 or 5xx responses for Second Shift keys or secrets. Check managed identity RBAC and network rules.'
+    query: 'union isfuzzy=true AzureDiagnostics | where ResourceProvider == "MICROSOFT.KEYVAULT" and toint(httpStatusCode_d) >= 400 and OperationName in ("KeyWrapKey", "KeyUnwrapKey", "KeyWrap", "KeyUnwrap", "SecretGet", "KeySign")'
+    threshold: 2
+  }
 ]
 
 // https://learn.microsoft.com/en-us/azure/templates/microsoft.insights/2023-12-01/scheduledqueryrules
@@ -198,13 +250,11 @@ resource logs 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = [
     properties: {
       displayName: rule.title
       description: rule.description
-      enabled: true
       severity: 2
+      enabled: true
       scopes: [workspace.id]
       evaluationFrequency: 'PT5M'
       windowSize: 'PT5M'
-      // Container Apps creates these tables after the first log arrives.
-      skipQueryValidation: true
       autoMitigate: true
       criteria: {
         allOf: [{
@@ -219,3 +269,5 @@ resource logs 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = [
     }
   }
 ]
+
+output actionGroupId string = operators.id

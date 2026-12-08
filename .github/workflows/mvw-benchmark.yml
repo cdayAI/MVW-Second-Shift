@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 85
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
         env:
           POSTGRES_PASSWORD: local-benchmark-only
         ports:
@@ -48,15 +48,11 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
-      - name: Check out the benchmark commit
-        run: |
-          curl --fail --silent --show-error --location --retry 2 --max-time 45 \
-            "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" |
-            tar -xz --strip-components=1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - run: python -m pip install '.[postgres]' './runtime[office]' 'aiohttp==3.14.5'
+      - run: python -m pip install '.[postgres,azure]' './runtime[office]' 'aiohttp==3.14.5'
       - run: docker build -f deploy/azure/Dockerfile -t second-shift:benchmark .
       - name: Measure and profile the app at the Azure CPU and memory limits
         env:

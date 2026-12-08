@@ -6,8 +6,8 @@
   "developer": {
     "name": "Second Shift",
     "websiteUrl": "https://{{HOSTNAME}}",
-    "privacyUrl": "https://{{HOSTNAME}}",
-    "termsOfUseUrl": "https://{{HOSTNAME}}"
+    "privacyUrl": "{{PRIVACY_URL}}",
+    "termsOfUseUrl": "{{TERMS_URL}}"
   },
   "name": {
     "short": "Second Shift",

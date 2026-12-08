@@ -138,7 +138,15 @@ def check_agent(request, admin):
                 bad = report("wrong agent key was refused", status == 401)
                 passed = good and bad
     finally:
-        status, _, _ = request("DELETE", path, auth=admin)
+        import time
+
+        status = 0
+        for attempt in range(3):
+            status, _, _ = request("DELETE", path, auth=admin)
+            if status in (204, 404) or (400 <= status < 500):
+                break
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
         cleaned = status == 204 or (not enrolled and status == 404)
         if not report("temporary agent removed" if cleaned else f"could not remove temporary agent {agent_id}", cleaned):
             passed = False

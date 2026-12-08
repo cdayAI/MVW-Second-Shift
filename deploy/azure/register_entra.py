@@ -66,7 +66,7 @@ def az(*args, stdin=None, label):
 
 
 def graph(method, endpoint, body=None):
-    url = f"https://graph.microsoft.com/v1.0/{endpoint}"
+    url = f"{_ACTIVE_GRAPH_BASE}/{endpoint}"
     payload = ("--headers", "Content-Type=application/json", "--body", json.dumps(body)) if body is not None else ()
     return az("rest", "--method", method, "--url", url, *payload, label=f"complete Graph {method} for {endpoint.split('?')[0]}")
 
@@ -213,23 +213,70 @@ def password_metadata(vault):
               "--query", f"[?name=='{SECRET_NAME}']", label="check the vault for the sign-in secret")
 
 
-def ensure_password(app, vault):
+CLOUD_ENDPOINTS = {
+    "AzureCloud": ("https://graph.microsoft.com/v1.0", "https://login.microsoftonline.com"),
+    "AzureUSGovernment": ("https://graph.microsoft.us/v1.0", "https://login.microsoftonline.us"),
+    "AzureChinaCloud": ("https://microsoftgraph.chinacloudapi.cn/v1.0", "https://login.partner.microsoftonline.cn"),
+}
+_ACTIVE_GRAPH_BASE = CLOUD_ENDPOINTS["AzureCloud"][0]
+DEFAULT_SECRET_DAYS = 180
+
+
+def _iso_expiry(days: int) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _set_vault_secret(vault: str, secret_text: str, app_id: str, key_id: str) -> None:
+    import os
+    import tempfile
+    from pathlib import Path
+
+    tags = (f"entra-app-id={app_id}", f"entra-key-id={key_id}")
+    if os.name != "nt":
+        az("keyvault", "secret", "set", "--vault-name", vault, "--name", SECRET_NAME,
+           "--file", "/dev/stdin", "--tags", *tags, "--query", "id",
+           stdin=secret_text.encode(), label="store the new sign-in secret in the vault")
+        return
+    with tempfile.TemporaryDirectory(prefix="ss-entra-") as tmp:
+        secret_file = Path(tmp) / "secret.txt"
+        secret_file.write_bytes(secret_text.encode("utf-8"))
+        try:
+            az("keyvault", "secret", "set", "--vault-name", vault, "--name", SECRET_NAME,
+               "--file", str(secret_file), "--tags", *tags, "--query", "id",
+               label="store the new sign-in secret in the vault")
+        finally:
+            try:
+                secret_file.write_bytes(b"\x00" * len(secret_text))
+                secret_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def ensure_password(app, vault, *, rotate: bool = False, valid_days: int = DEFAULT_SECRET_DAYS):
     existing = password_metadata(vault)
+    previous_key_id = ""
     if existing:
         record = existing[0]
         tags = record.get("tags") or {}
         if tags.get("entra-app-id") != app["appId"] or not record["attributes"]["enabled"]:
             raise ValueError("The vault already has a sign-in secret with a different or unverified registration. Check it before replacing it.")
-        return
+        if not rotate:
+            return
+        previous_key_id = str(tags.get("entra-key-id") or "")
     # https://learn.microsoft.com/en-us/graph/api/application-addpassword?view=graph-rest-1.0
     # https://learn.microsoft.com/en-us/graph/api/application-removepassword?view=graph-rest-1.0
     endpoint = f"applications/{app['id']}"
-    credential = graph("POST", f"{endpoint}/addPassword", {"passwordCredential": {"displayName": "Second Shift Azure kit"}})
+    credential = graph("POST", f"{endpoint}/addPassword", {
+        "passwordCredential": {
+            "displayName": "Second Shift Azure kit",
+            "endDateTime": _iso_expiry(max(1, min(int(valid_days), 365))),
+        }
+    })
     # https://learn.microsoft.com/en-us/cli/azure/keyvault/secret?view=azure-cli-latest#az-keyvault-secret-set
     try:
-        az("keyvault", "secret", "set", "--vault-name", vault, "--name", SECRET_NAME,
-           "--file", "/dev/stdin", "--tags", f"entra-app-id={app['appId']}", f"entra-key-id={credential['keyId']}",
-           "--query", "id", stdin=credential["secretText"].encode(), label="store the new sign-in secret in the vault")
+        _set_vault_secret(vault, credential["secretText"], app["appId"], credential["keyId"])
     except ValueError as error:
         try:
             metadata = password_metadata(vault)
@@ -242,15 +289,27 @@ def ensure_password(app, vault):
         except ValueError:
             raise ValueError("The vault write failed. In Entra, remove the new Second Shift Azure kit credential before retrying.") from None
         raise error
+    if rotate and previous_key_id and previous_key_id != credential["keyId"]:
+        try:
+            graph("POST", f"{endpoint}/removePassword", {"keyId": previous_key_id})
+        except ValueError:
+            print("Warning: rotated secret stored in Key Vault, but the previous Entra credential could not be removed automatically.", file=sys.stderr)
 
 
 def main():
+    global _ACTIVE_GRAPH_BASE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("public_origin")
     parser.add_argument("--vault", required=True, help="Vault created for this deployment.")
     parser.add_argument("--name", default="Second Shift", help="Use a different name for a second deployment.")
     parser.add_argument("--app-id", type=uuid.UUID, help="Explicit client ID of an existing registration.")
     parser.add_argument("--copilot-uri", help="Application ID URI returned by the Microsoft Entra SSO registration.")
+    parser.add_argument("--cloud", choices=sorted(CLOUD_ENDPOINTS), default="AzureCloud",
+                        help="Target Azure cloud environment (default: AzureCloud).")
+    parser.add_argument("--rotate-secret", action="store_true",
+                        help="Issue a new Entra client secret, store it in Key Vault, and remove the previous Entra credential.")
+    parser.add_argument("--secret-days", type=int, default=DEFAULT_SECRET_DAYS,
+                        help=f"Client secret validity window in days (1-365, default: {DEFAULT_SECRET_DAYS}).")
     for flag, permission in GRAPH_PERMISSIONS.items():
         parser.add_argument(f"--{flag.replace('_', '-')}", action="store_true", help=f"Request Graph application permission {permission}.")
     flags = parser.parse_args()
@@ -260,8 +319,10 @@ def main():
             raise ValueError("Use the api:// Application ID URI returned by the Microsoft Entra SSO registration.")
         # https://learn.microsoft.com/en-us/cli/azure/account?view=azure-cli-latest#az-account-show
         account = az("account", "show", "--query", "{tenant:tenantId,cloud:environmentName}", label="read the selected account")
-        if account["cloud"] != "AzureCloud":
-            raise ValueError("Select an Azure public cloud subscription before running this tool.")
+        if account["cloud"] != flags.cloud:
+            raise ValueError(f"Select an {flags.cloud} subscription before running this tool (found {account['cloud']}).")
+        graph_base, login_base = CLOUD_ENDPOINTS[flags.cloud]
+        _ACTIVE_GRAPH_BASE = graph_base
         tenant = str(uuid.UUID(account["tenant"]))
         requested = graph_role_ids(flags)
         app = lookup_app(flags.name, flags.app_id)
@@ -270,7 +331,7 @@ def main():
         if changes := app_changes(app, origin, flags.copilot_uri, requested):
             graph("PATCH", f"applications/{app['id']}", changes)
         principal = enterprise(app["appId"])
-        ensure_password(app, flags.vault)
+        ensure_password(app, flags.vault, rotate=flags.rotate_secret, valid_days=flags.secret_days)
     except (ValueError, TypeError, KeyError) as error:
         message = str(error) if type(error) is ValueError else "Azure returned an incomplete result. Check the selected tenant and retry."
         print(f"Second Shift registration stopped. {message}", file=sys.stderr)
@@ -281,9 +342,9 @@ def main():
     print(f"Enterprise application object ID: {principal}")
     print(f"Key Vault secret name: {SECRET_NAME}")
     # https://learn.microsoft.com/en-us/entra/identity-platform/v2-admin-consent
-    query = urlencode({"client_id": app["appId"], "scope": "https://graph.microsoft.com/.default",
+    query = urlencode({"client_id": app["appId"], "scope": f"{graph_base.removesuffix('/v1.0')}/.default",
                        "redirect_uri": f"{origin}/auth/callback", "state": str(uuid.uuid4())})
-    print(f"Admin consent link for Graph permissions: https://login.microsoftonline.com/{tenant}/v2.0/adminconsent?{query}")
+    print(f"Admin consent link for Graph permissions: {login_base}/{tenant}/v2.0/adminconsent?{query}")
     return 0
 
 

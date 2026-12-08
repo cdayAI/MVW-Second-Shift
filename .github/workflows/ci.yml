@@ -2,12 +2,19 @@ name: Second Shift CI
 
 on:
   pull_request:
-    branches: [claude/friendly-shannon-e8jwva]
+    branches: [main, 'release/**', claude/friendly-shannon-e8jwva]
   push:
-    branches: [claude/friendly-shannon-e8jwva]
+    branches: [main, 'release/**', claude/friendly-shannon-e8jwva]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   python:
@@ -22,7 +29,7 @@ jobs:
             postgres: ''
           - posture: secure with PostgreSQL
             secure: '1'
-            postgres: postgres:16
+            postgres: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     services:
       postgres:
         image: ${{ matrix.postgres }}
@@ -42,20 +49,22 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - run: python -m pip install '.[postgres,dev]' './runtime[office]'
+      - run: python -m pip install '.[postgres,azure,dev]' './runtime[office]'
       - if: matrix.secure == '0'
-        run: python -m ruff check .
+        run: python -m ruff check . && (cd runtime && python -m ruff check .)
       - name: Run the whole suite
         env:
           MAVERICK_TEST_SECURE_DEFAULT: ${{ matrix.secure }}
           MAVERICK_PG_DSN: ${{ matrix.postgres != '' && format('postgresql://postgres:local-ci-password@127.0.0.1:{0}/postgres', job.services.postgres.ports['5432']) || '' }}
         run: python -m pytest -q -n auto --dist loadfile
-      - if: matrix.secure == '0'
-        run: python -m pytest tests
+      - name: Run runtime suite
+        env:
+          MAVERICK_TEST_SECURE_DEFAULT: ${{ matrix.secure }}
+        run: python -m pytest -q tests
         working-directory: runtime
 
   kits:
-    name: Connection kits
+    name: Connection kits & UI scripts
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -67,11 +76,12 @@ jobs:
           dotnet-version: '8.0.x'
       - run: npm ci && npm test
         working-directory: kits/typescript
-      - run: dotnet test kits/dotnet/tests
-      # This kit starts its mock server from a console test runner.
-      # https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test
-      # https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-run
-      - name: Run .NET mock gateway checks
+      - name: Run standalone dashboard JS tests
+        run: |
+          for script in tests/new/*.cjs; do
+            node "$script"
+          done
+      - name: Build and run .NET mock gateway checks
         run: |
           log="$RUNNER_TEMP/second-shift-dotnet.log"
           if ! dotnet run --project kits/dotnet/tests --configuration Release > "$log" 2>&1; then
@@ -81,6 +91,52 @@ jobs:
             exit 1
           fi
           cat "$log"
+
+  packages:
+    name: Teams & M365 Copilot packagers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Verify Teams and M365 Copilot manifest packaging
+        run: |
+          python teams-app/build_package.py \
+            --bot-app-id 11111111-2222-3333-4444-555555555555 \
+            --hostname secondshift.example.com \
+            --privacy-url https://secondshift.example.com/privacy \
+            --terms-url https://secondshift.example.com/terms \
+            --out "$RUNNER_TEMP/teams.zip"
+          python m365-copilot/build.py \
+            --origin https://secondshift.example.com \
+            --package-id 11111111-2222-3333-4444-555555555555 \
+            --tenant-id 66666666-7777-8888-9999-aaaaaaaaaaaa \
+            --application-id-uri api://secondshift.example.com/11111111-2222-3333-4444-555555555555 \
+            --auth-config-id entraid-sso-config \
+            --privacy-url https://secondshift.example.com/privacy \
+            --terms-url https://secondshift.example.com/terms \
+            --output "$RUNNER_TEMP/m365.zip"
+
+  security:
+    name: Security & dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - run: python -m pip install '.[postgres,azure,dev]' './runtime[office]' pip-audit
+      - name: Python dependency vulnerability audit
+        run: python -m pip_audit --strict --progress-spinner off
+      - name: TypeScript kit dependency audit
+        run: npm audit --audit-level=high
+        working-directory: kits/typescript
+      - name: Python security lint check (Bandit high-severity rules)
+        run: python -m ruff check --select S102,S103,S301,S307,S324,S501,S506,S602 maverick maverick_dashboard runtime/second_shift_runtime
 
   azure:
     name: Azure build checks

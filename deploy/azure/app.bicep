@@ -21,6 +21,12 @@ param secretVersions object = {}
 param enableTeams bool = false
 @description('Application (client) ID of the single-tenant Teams bot registration when Teams is enabled.')
 param teamsBotAppId string = ''
+@description('Mount an optional static break-glass dashboard token from Key Vault. Leave false for pure Entra OIDC.')
+param enableBreakGlassToken bool = false
+@description('Restrict Container Apps ingress to the virtual network instead of exposing a public endpoint.')
+param internalIngress bool = false
+@description('Optional Container Apps IP security restriction rules.')
+param ipSecurityRestrictions array = []
 
 var suffix = uniqueString(resourceGroup().id, prefix)
 var dataPath = '/var/lib/second-shift'
@@ -32,11 +38,11 @@ var publicOrigin = empty(publicHostname) ? 'https://${prefix}.${appsEnvironment.
 var vaultUri = vault.properties.vaultUri
 var storageName = 'second-shift-data'
 var teamsVaultReferences = enableTeams ? { SECOND_SHIFT_TEAMS_BOT_SECRET: 'teams-bot-secret' } : {}
-var references = union(platformVaultReferences, teamsVaultReferences, {
+var breakGlassReferences = enableBreakGlassToken ? { SECOND_SHIFT_DASHBOARD_TOKEN: 'dashboard-token' } : {}
+var references = union(platformVaultReferences, teamsVaultReferences, breakGlassReferences, {
   SECOND_SHIFT_PG_DSN: 'postgres-dsn'
   SECOND_SHIFT_OIDC_CLIENT_SECRET: 'oidc-client-secret'
   SECOND_SHIFT_OIDC_SESSION_SECRET: 'oidc-session-secret'
-  SECOND_SHIFT_DASHBOARD_TOKEN: 'dashboard-token'
   SECOND_SHIFT_ENCRYPTION_KEY: 'deployment-encryption-key'
   SECOND_SHIFT_ENCRYPTION_KEY_DIGEST: 'deployment-encryption-key-digest'
   SECOND_SHIFT_AUDIT_SIGNING_KEY: 'audit-signing-key'
@@ -97,6 +103,7 @@ var settings = union({ SECOND_SHIFT_CLIENT_ID: prefix }, platformSettings, {
   SECOND_SHIFT_ENCRYPT_STRICT: '1'
   SECOND_SHIFT_ENCRYPT_PER_TENANT: '1'
   SECOND_SHIFT_KMS_KEY_ID: '${vaultUri}keys/second-shift-encryption'
+  SECOND_SHIFT_KMS_DEK_CACHE_TTL: '300'
   SECOND_SHIFT_AUDIT_REQUIRE_OFFHOST_KEY: '1'
   SECOND_SHIFT_WORLD_BACKEND: 'postgres'
   SECOND_SHIFT_PG_POOL_SIZE: '8'
@@ -117,13 +124,13 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
     managedEnvironmentId: appsEnvironment.id
     workloadProfileName: 'Consumption'
     configuration: {
-      activeRevisionsMode: 'Multiple'
+      activeRevisionsMode: 'Single'
       ingress: {
-        external: true
+        external: !internalIngress
         targetPort: 8000
         transport: 'http'
         allowInsecure: false
-        traffic: [{ latestRevision: true, weight: 100 }]
+        ipSecurityRestrictions: ipSecurityRestrictions
       }
       registries: [
         { server: registry.properties.loginServer, identity: identity.id }
@@ -137,6 +144,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
       ]
     }
     template: {
+      terminationGracePeriodSeconds: 30
       scale: { minReplicas: 1, maxReplicas: 1 }
       volumes: [
         {
@@ -162,9 +170,9 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           probes: [
             {
               type: 'Startup'
-              httpGet: { path: '/livez', port: 8000 }
+              httpGet: { path: '/readyz', port: 8000 }
               periodSeconds: 5
-              timeoutSeconds: 3
+              timeoutSeconds: 5
               failureThreshold: 30
             }
             {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 from pathlib import Path
@@ -11,12 +12,29 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 _PACKAGED_JSON = ("manifest.json", "declarative-agent.json", "api-plugin.json", "openapi.json")
 _ICONS = ("color.png", "outline.png")
+_PLACEHOLDER_RE = re.compile(r"__[A-Z0-9_]+__")
 
 
 def https_address(value: str) -> str:
     parsed = urlsplit(value)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
-        raise argparse.ArgumentTypeError("Use a public HTTPS address without embedded credentials.")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if (
+        parsed.scheme != "https"
+        or not host
+        or is_ip
+        or "." not in host
+        or host in {"localhost", "localhost.localdomain"}
+        or host.endswith(".local")
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+    ):
+        raise argparse.ArgumentTypeError("Use a public HTTPS DNS address without embedded credentials.")
     return value
 
 
@@ -74,7 +92,10 @@ def main() -> None:
     with ZipFile(args.output, "w", compression=ZIP_DEFLATED) as package:
         for name in _PACKAGED_JSON:
             template = json.loads((folder / name).read_text(encoding="utf-8"))
-            package.writestr(name, json.dumps(substitute(template, tokens), ensure_ascii=False, indent=2) + "\n")
+            rendered = json.dumps(substitute(template, tokens), ensure_ascii=False, indent=2) + "\n"
+            if leftover := _PLACEHOLDER_RE.findall(rendered):
+                raise SystemExit(f"Unreplaced placeholder(s) in {name}: {', '.join(sorted(set(leftover)))}")
+            package.writestr(name, rendered)
         for name in _ICONS:
             package.write(folder / name, name)
     print(f"Created {args.output}")

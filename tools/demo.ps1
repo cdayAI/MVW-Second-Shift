@@ -1,20 +1,28 @@
 # Run Second Shift on this computer with demo data, all in this one PowerShell window.
 # From the repository folder:
-#   powershell -ExecutionPolicy Bypass -File tools\demo.ps1
+#   powershell -ExecutionPolicy Bypass -File tools\demo.ps1 [-Update]
 # Press Enter in this window to stop it. Delete the demo-data folder to start over.
 # For looking around only: it runs without sign-in and trusts this computer.
+
+param(
+    [switch]$Update
+)
 
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $python = Join-Path (Get-Location) ".venv\Scripts\python.exe"
+$needsInstall = $Update.IsPresent
 if (-not (Test-Path $python)) {
     Write-Host "Making the Python environment..."
     py -3.12 -m venv .venv
+    $needsInstall = $true
 }
-Write-Host "Installing Second Shift (the first time takes a minute or two)..."
-# The agent factory runs on the Second Shift runtime, which is installed from its own folder first.
-& $python -m pip install --quiet --disable-pip-version-check -e ".\runtime[office]" -e .
-if ($LASTEXITCODE -ne 0) { throw "Installing Second Shift failed. The lines above say why." }
+if ($needsInstall) {
+    Write-Host "Installing Second Shift (the first time takes a minute or two)..."
+    # The agent factory runs on the Second Shift runtime, which is installed from its own folder first.
+    & $python -m pip install --quiet --disable-pip-version-check -e ".\runtime[office]" -e .
+    if ($LASTEXITCODE -ne 0) { throw "Installing Second Shift failed. The lines above say why." }
+}
 
 $data = Join-Path (Get-Location) "demo-data"
 $fresh = -not (Test-Path (Join-Path $data "external_agents.json"))
