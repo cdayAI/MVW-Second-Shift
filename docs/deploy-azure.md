@@ -48,15 +48,20 @@ By default, the Azure kit provisions:
 - **Key Vault Premium (HSM-backed RSA-HSM wrapping key)** with a 15-month
   rotation policy, purge protection, and Private Endpoint access.
 - **PostgreSQL 16 Flexible Server** with `ZoneRedundant` HA, 35-day
-  geo-redundant backups, TLS 1.2+ enforcement, connection logging, and
-  Log Analytics diagnostics.
-- **Azure Files (`Standard_ZRS`)** with 30-day soft delete and Private Endpoint
-  access, **Premium ACR** with Private Endpoint access, **NSGs** on subnets,
-  and **90-day Log Analytics** retention.
+  geo-redundant backups, TLS 1.2+ enforcement, `pgAudit` (`ddl, role, write`),
+  connection/disconnection/checkpoint logging, optional Entra DBA admin
+  (`entraAdminObjectId`), and Log Analytics diagnostics.
+- **Azure Files (`Standard_ZRS`)** with infrastructure encryption, SMB 3.1.1
+  AES-GCM channel encryption, 30-day soft delete and Private Endpoint access,
+  **Premium ACR** with disabled anonymous pull/export policy and Private Endpoint
+  access, **NSGs** on subnets, and **90-day Log Analytics** retention.
 - **Single-revision Container App** with `/readyz` startup probe, 30s
-  graceful shutdown, and pure Entra OIDC sign-in (no static break-glass
-  `dashboard-token` mounted unless `enableBreakGlassToken=true` is explicitly
-  passed).
+  graceful shutdown, encrypted records (`SECOND_SHIFT_ENCRYPT_RECORDS=1`),
+  pure Entra OIDC sign-in (no static break-glass `dashboard-token` mounted
+  unless `enableBreakGlassToken=true` is explicitly passed), and optional
+  **Azure Front Door Premium + WAF DRS 2.1** (`enableFrontDoor=true` via
+  `frontdoor.bicep`, restricting NSG HTTPS inbound via
+  `httpsInboundSourcePrefix=AzureFrontDoor.Backend`).
 
 See the operational runbooks under `docs/runbooks/` for
 [key rotation](runbooks/key-rotation.md),
@@ -311,10 +316,18 @@ az deployment group create -g "$rg" -n second-shift-app \
   --template-file deploy/azure/app.bicep \
   --parameters prefix="$prefix" vaultName="$vault" entraClientId="$entra_client" \
     image="second-shift@$digest"
+# Optional: enable Azure Front Door Premium + WAF DRS 2.1 by passing
+#   enableFrontDoor=true logAnalyticsWorkspaceId="$log_ws_id"
+# to app.bicep and locking infra.bicep NSG inbound with
+#   httpsInboundSourcePrefix=AzureFrontDoor.Backend.
 curl --fail "$origin/livez"
 curl --fail "$origin/readyz"
 ```
 
+`app.bicep` enables `SECOND_SHIFT_ENCRYPT_RECORDS=1` alongside
+`SECOND_SHIFT_ENCRYPT_AT_REST=1` and `SECOND_SHIFT_ENCRYPT_PER_TENANT=1` so
+PostgreSQL `second_shift_records` and `second_shift_keyed_*` payloads remain
+encrypted at rest with forced RLS enabled.
 `/livez` checks that the service responds. `/readyz` rejects a PostgreSQL
 connection in recovery or marked read-only. With row-level security on, it
 also requires a workspace ID and a login subject to the row policies.
@@ -687,7 +700,7 @@ options `--mvw --population 20000 --seconds 120 --require-targets` with
 ## Local verification
 
 ```bash
-for template in vault infra postgres app; do
+for template in vault infra postgres app frontdoor; do
   az bicep build --file "deploy/azure/$template.bicep" --stdout >/dev/null || break
 done
 docker build -f deploy/azure/Dockerfile -t second-shift:local .

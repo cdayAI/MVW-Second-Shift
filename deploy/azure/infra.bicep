@@ -24,6 +24,10 @@ param storageSku string = 'Standard_ZRS'
 @allowed(['Basic', 'Standard', 'Premium'])
 @description('Container Registry SKU. Premium is required for Private Endpoints.')
 param registrySku string = 'Premium'
+@description('Source IP prefix or service tag permitted inbound on HTTPS 443 to Container Apps NSG (set AzureFrontDoor.Backend when fronted by Front Door).')
+param httpsInboundSourcePrefix string = 'Internet'
+@description('Deploy the Container Apps managed environment internal-only with no public VIP.')
+param internalEnvironment bool = false
 @minValue(30)
 @maxValue(730)
 param logRetentionDays int = 90
@@ -58,7 +62,7 @@ resource appsNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           direction: 'Inbound'
           access: 'Allow'
           protocol: 'Tcp'
-          sourceAddressPrefix: 'Internet'
+          sourceAddressPrefix: httpsInboundSourcePrefix
           sourcePortRange: '*'
           destinationAddressPrefix: '*'
           destinationPortRange: '443'
@@ -190,7 +194,10 @@ resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   location: location
   properties: {
     zoneRedundant: zoneRedundant
-    vnetConfiguration: { infrastructureSubnetId: appsSubnet.id }
+    vnetConfiguration: {
+      infrastructureSubnetId: appsSubnet.id
+      internal: internalEnvironment
+    }
     workloadProfiles: [
       { name: 'Consumption', workloadProfileType: 'Consumption' }
     ]
@@ -213,6 +220,9 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     allowBlobPublicAccess: false
     supportsHttpsTrafficOnly: true
     minimumTlsVersion: 'TLS1_2'
+    encryption: {
+      requireInfrastructureEncryption: true
+    }
     publicNetworkAccess: enablePrivateEndpoints ? 'Disabled' : 'Enabled'
     networkAcls: {
       bypass: 'AzureServices'
@@ -225,6 +235,12 @@ resource fileService 'Microsoft.Storage/storageAccounts/fileServices@2023-05-01'
   parent: storage
   name: 'default'
   properties: {
+    protocolSettings: {
+      smb: {
+        versions: 'SMB3.1.1'
+        channelEncryption: 'AES-128-GCM;AES-256-GCM'
+      }
+    }
     shareDeleteRetentionPolicy: {
       enabled: true
       days: 30
@@ -247,6 +263,8 @@ resource dataMount 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
   properties: {
     azureFile: {
       accountName: storage.name
+      // Container Apps managedEnvironments/storages supports accountKey auth only for Azure Files SMB mounts;
+      // traffic stays inside the VNet via Private Endpoint over SMB 3.1.1 AES-GCM.
       accountKey: storage.listKeys().keys[0].value
       shareName: data.name
       accessMode: 'ReadWrite'
@@ -261,7 +279,14 @@ resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
   sku: { name: registrySku }
   properties: {
     adminUserEnabled: false
+    anonymousPullEnabled: false
+    zoneRedundancy: (registrySku == 'Premium' && zoneRedundant) ? 'Enabled' : 'Disabled'
     publicNetworkAccess: (enablePrivateEndpoints && registrySku == 'Premium' && !allowAcrPublicAccess) ? 'Disabled' : 'Enabled'
+    policies: registrySku == 'Premium' ? {
+      exportPolicy: {
+        status: 'disabled'
+      }
+    } : {}
   }
 }
 

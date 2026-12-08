@@ -6,12 +6,12 @@ This runbook covers rotating every cryptographic key and external credential use
 
 | Secret / Key | Location | Default / Target Cadence | Impact on Rotation |
 | --- | --- | --- | --- |
-| `second-shift-encryption` (KEK) | Azure Key Vault (`keys/`) | Automated every 15 months (`rotationPolicy` in `vault.bicep`) | Zero downtime; DEK cache expires within 300s (`SECOND_SHIFT_KMS_DEK_CACHE_TTL=300`) |
+| `second-shift-encryption` (KEK) | Azure Key Vault (`keys/`) | Automated every 15 months (`rotationPolicy` in `vault.bicep`) | Zero downtime; DEK cache expires within 300s (`SECOND_SHIFT_KMS_DEK_CACHE_TTL=300`); protects at-rest envelopes including `SECOND_SHIFT_ENCRYPT_RECORDS=1` |
 | `oidc-client-secret` | Entra App Registration + Key Vault | Every 180 days (`register_entra.py --rotate-secret`) | Restart revision after updating Key Vault version |
 | `oidc-session-secret` | Key Vault | Every 90–180 days | Invalidates active browser sessions (users re-authenticate via Entra) |
 | `postgres-dsn` (service password) | PostgreSQL role + Key Vault | Every 90–180 days | Brief reconnect on revision restart |
 | `audit-signing-key` | Key Vault | Annually or on suspected compromise | New day files sign with new key; retain previous public key/chain for historical verification |
-| `deployment-encryption-key` | Key Vault | Only via controlled keyring rotation | **Never overwrite in place** without keeping the prior key in `at_rest.d/` until all ciphertexts are re-encrypted |
+| `deployment-encryption-key` | Key Vault | Only via controlled keyring rotation | **Never overwrite in place** without keeping the prior key in `at_rest.d/` until all ciphertexts (including `SECOND_SHIFT_ENCRYPT_RECORDS=1` bodies) are re-encrypted |
 | `teams-bot-secret` | Entra Bot Registration + Key Vault | Every 180 days | Restart revision after updating Key Vault version |
 | `dashboard-token` (if enabled) | Key Vault | Disable when not needed; rotate immediately after break-glass use | Immediately revokes prior static bearer on revision restart |
 

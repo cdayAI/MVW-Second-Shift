@@ -137,6 +137,18 @@ jobs:
         working-directory: kits/typescript
       - name: Python security lint check (Bandit high-severity rules)
         run: python -m ruff check --select S102,S103,S301,S307,S324,S501,S506,S602 maverick maverick_dashboard runtime/second_shift_runtime
+      - name: Secret scan (gitleaks)
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "$archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --no-banner --redact --config .gitleaks.toml .
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/sbom.cdx.json
 
   azure:
     name: Azure build checks
@@ -144,6 +156,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: docker build -f deploy/azure/Dockerfile -t second-shift:ci .
+      - name: Scan Azure container image (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: second-shift:ci
+          scan-type: image
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Scan Azure IaC and Dockerfile (Checkov)
+        uses: bridgecrewio/checkov-action@99bb2caf247dfd9f03cf984373bc6043d4e32ebf # v12.1347.0
+        with:
+          config_file: .checkov.yaml
+          soft_fail: false
       - name: Run the image and check both health endpoints
         run: |
           SECOND_SHIFT_DASHBOARD_TOKEN=$(openssl rand -hex 32)

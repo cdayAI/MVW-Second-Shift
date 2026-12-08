@@ -27,6 +27,13 @@ param enableBreakGlassToken bool = false
 param internalIngress bool = false
 @description('Optional Container Apps IP security restriction rules.')
 param ipSecurityRestrictions array = []
+@description('Deploy Azure Front Door Premium with WAF DRS 2.1 in front of the Container App.')
+param enableFrontDoor bool = false
+@maxLength(253)
+@description('Optional custom domain hostname bound to Azure Front Door when enableFrontDoor is true.')
+param frontDoorCustomDomain string = ''
+@description('Optional Log Analytics workspace resource ID for Front Door diagnostics.')
+param logAnalyticsWorkspaceId string = ''
 
 var suffix = uniqueString(resourceGroup().id, prefix)
 var dataPath = '/var/lib/second-shift'
@@ -102,6 +109,7 @@ var settings = union({ SECOND_SHIFT_CLIENT_ID: prefix }, platformSettings, {
   SECOND_SHIFT_ENCRYPT_AT_REST: '1'
   SECOND_SHIFT_ENCRYPT_STRICT: '1'
   SECOND_SHIFT_ENCRYPT_PER_TENANT: '1'
+  SECOND_SHIFT_ENCRYPT_RECORDS: '1'
   SECOND_SHIFT_KMS_KEY_ID: '${vaultUri}keys/second-shift-encryption'
   SECOND_SHIFT_KMS_DEK_CACHE_TTL: '300'
   SECOND_SHIFT_AUDIT_REQUIRE_OFFHOST_KEY: '1'
@@ -138,7 +146,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
       secrets: [
         for name in secretNames: {
           name: 's-${uniqueString(name)}'
-          keyVaultUrl: '${vaultUri}secrets/${name}${contains(secretVersions, name) ? '/${secretVersions[name]}' : ''}'
+          keyVaultUrl: '${vaultUri}secrets/${name}${contains(secretVersions, name) && !empty(secretVersions[name]) ? '/${secretVersions[name]}' : ''}'
           identity: identity.id
         }
       ]
@@ -205,4 +213,16 @@ module teams 'teams.bicep' = if (enableTeams) {
   }
 }
 
+module frontDoor 'frontdoor.bicep' = if (enableFrontDoor) {
+  name: 'second-shift-front-door'
+  params: {
+    prefix: prefix
+    originHostName: app.properties.configuration.ingress.fqdn
+    customDomainHostName: frontDoorCustomDomain
+    logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
+  }
+}
+
 output publicOrigin string = publicOrigin
+output containerAppFqdn string = app.properties.configuration.ingress.fqdn
+output frontDoorHostName string = enableFrontDoor ? frontDoor.outputs.frontDoorHostName : ''

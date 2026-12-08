@@ -53,8 +53,8 @@ def main(argv: list[str] | None = None) -> int:
         return r.json() if r.content else {}
 
     agents = [
-        ("resort-concierge", "copilot", "Guest Services", "Answers guest questions about properties, check-in and amenities.", 300, ["lookup_reservation:low", "send_guest_email:medium", "issue_refund:high"]),
-        ("owner-billing-assistant", "foundry", "Finance", "Explains member maintenance fees and payment plans.", 500, ["read_invoice:low", "set_payment_plan:medium"]),
+        ("customer-support-assistant", "copilot", "Customer Support", "Answers customer questions about accounts, orders and service tiers.", 300, ["lookup_account:low", "send_customer_email:medium", "issue_refund:high"]),
+        ("finance-billing-assistant", "foundry", "Finance", "Explains customer billing invoices and payment plans.", 500, ["read_invoice:low", "set_payment_plan:medium"]),
         ("hr-policy-helper", "m365_copilot", "Human Resources", "Answers employee questions about HR policies.", 150, ["search_policies:low", "open_hr_case:medium"]),
         ("it-ticket-triage", "servicenow", "IT", "Sorts and routes incoming IT tickets.", 200, ["read_ticket:low", "assign_ticket:low", "close_ticket:medium"]),
         ("workday-onboarding", "workday", "Human Resources", "Walks new hires through onboarding tasks.", 100, ["read_worker:low", "update_worker:medium"]),
@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
             "description": desc, "owner": "demo-owner@example.com", "max_risk": "medium", "approval_at": "medium",
             "allow_tools": tools, "max_dollars": budget, "budget_period": "monthly"}), "enroll " + aid)
         keys[aid] = {"Authorization": "Bearer " + ok(c.post(f"/api/v1/external-agents/{aid}/credentials", json={"surface": "rest"}), "key")["token"]}
-    costs = {"resort-concierge": [42.1, 38.7, 51.2, 61.0, 70.3], "owner-billing-assistant": [88.0, 95.5, 120.25],
+    costs = {"customer-support-assistant": [42.1, 38.7, 51.2, 61.0, 70.3], "finance-billing-assistant": [88.0, 95.5, 120.25],
              "hr-policy-helper": [12.4, 9.9, 15.0], "it-ticket-triage": [22.0, 25.5, 31.0, 18.75],
              "workday-onboarding": [4.2, 6.1], "sales-proposal-writer": [64.0, 71.5, 80.0]}
     for aid, amounts in costs.items():
@@ -79,9 +79,9 @@ def main(argv: list[str] | None = None) -> int:
     def screen(aid, tool, risk, detail):
         return ok(c.post("/api/v1/external/screen", headers=keys[aid], json={"tool": tool, "risk": risk, "detail": detail}), "screen")
 
-    screen("resort-concierge", "lookup_reservation", "low", "Look up reservation for a guest at Harbor View Resort.")
-    screen("resort-concierge", "send_guest_email", "medium", "Email a late check-out confirmation to a guest.")
-    screen("owner-billing-assistant", "set_payment_plan", "medium", "Set a 6-month payment plan for an account's maintenance fees.")
+    screen("customer-support-assistant", "lookup_account", "low", "Look up account summary for a customer in Acme Portal.")
+    screen("customer-support-assistant", "send_customer_email", "medium", "Email a service status confirmation to a customer.")
+    screen("finance-billing-assistant", "set_payment_plan", "medium", "Set a 6-month payment plan for an account's billing invoices.")
     screen("it-ticket-triage", "close_ticket", "medium", "Close ticket INC0012345 as resolved.")
     screen("sales-proposal-writer", "send_proposal", "medium", "Send a proposal to a prospective customer.")
     for _ in range(5):  # repeated rule breaks contain the agent

@@ -1,4 +1,4 @@
-# Second Shift performance at MVW's size
+# Second Shift performance at 20,000-seat enterprise scale
 
 Measure the six workloads on a local PostgreSQL 16 database using the
 resource limits in the Azure kit. The hosted benchmark builds the Azure
@@ -212,7 +212,7 @@ within one second (highest page p95 111 ms) with no page or Teams failures.
 In the 100-person burst, 23 pages finished within two seconds and page p95
 reached 3.74 seconds. The burst target remains open.
 
-### Full MVW workload, 20,000 people and the selected Azure limits
+### Full 20,000-seat enterprise workload and the selected Azure limits
 
 [Hosted run](https://github.com/Daybreak-AI-Labs/MVW-Second-Shift/actions/runs/45551358398/job/138993038063)
 

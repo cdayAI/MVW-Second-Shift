@@ -1,0 +1,15 @@
+title = "Second Shift Gitleaks policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow explicit pragma markers and synthetic secret/test fixture paths"
+regexes = [
+  '''#\s*pragma:\s*allowlist\s*secret''',
+]
+paths = [
+  '''^tests/''',
+  '''^kits/typescript/test/''',
+  '''^kits/dotnet/tests/''',
+]

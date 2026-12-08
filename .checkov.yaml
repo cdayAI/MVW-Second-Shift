@@ -1,0 +1,12 @@
+framework:
+  - bicep
+  - dockerfile
+directory:
+  - deploy/azure
+quiet: true
+compact: true
+skip-check:
+  # ACA managedEnvironments/storages requires accountKey for Azure Files; traffic stays in VNet + SMB 3.1.1.
+  - CKV_AZURE_100
+  # Optional public ingress can be restricted via internalEnvironment=true / httpsInboundSourcePrefix.
+  - CKV_AZURE_101
