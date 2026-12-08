@@ -146,6 +146,84 @@ Check(await client.ReportRunAsync(keyedStart, result) == 42, "unkeyed report rec
 CheckKey(Take("POST", "/runs"), null);
 
 Check(requests.IsEmpty && replies.IsEmpty, "no unexpected requests");
+
+// Verify v2 HMAC-SHA256 signing, Ed25519 signing, 1 MiB cap, and caller cancellation
+{
+    var signedHeaders = new ConcurrentQueue<(IHeaderDictionary Headers, string Body)>();
+    var sigBuilder = WebApplication.CreateBuilder();
+    sigBuilder.Logging.ClearProviders();
+    sigBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+    await using var sigServer = sigBuilder.Build();
+    var bigMode = false;
+    sigServer.Run(async context =>
+    {
+        using var r = new StreamReader(context.Request.Body);
+        var b = await r.ReadToEndAsync();
+        signedHeaders.Enqueue((new HeaderDictionary(context.Request.Headers.ToDictionary(kv => kv.Key, kv => kv.Value)), b));
+        context.Response.StatusCode = 200;
+        context.Response.ContentType = "application/json";
+        if (bigMode)
+        {
+            await context.Response.WriteAsync("{\"allowed\":true,\"pad\":\"" + new string('x', 1024 * 1024 + 64) + "\"}");
+            return;
+        }
+        await context.Response.WriteAsync("""{"allowed":true}""");
+    });
+    await sigServer.StartAsync();
+    var sigOrigin = sigServer.Urls.Single();
+
+    using var hmacClient = new SecondShiftClient(sigOrigin, SecondShiftAuth.Hmac("agent-dotnet", "hmac-secret-value"));
+    Check(await hmacClient.ScreenAsync("lookup", "Read", Risk.Low), "v2 hmac screen allowed");
+    Check(signedHeaders.TryDequeue(out var seenHmac), "v2 hmac request recorded");
+    Check(seenHmac.Headers["X-Second-Shift-Agent-Id"] == "agent-dotnet", "v2 hmac agent id");
+    Check(seenHmac.Headers["X-Second-Shift-Signature-Version"] == "2", "v2 hmac version");
+    var bodyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seenHmac.Body))).ToLowerInvariant();
+    var canonical = JsonSerializer.Serialize(new[] {
+        "second-shift-external-request-v2", "hmac", "agent-dotnet",
+        seenHmac.Headers["X-Second-Shift-Timestamp"].ToString(), seenHmac.Headers["X-Second-Shift-Nonce"].ToString(),
+        "POST", "/api/v1/external/screen", "", sigOrigin, bodyHash
+    });
+    var expectedSig = "sha256=" + Convert.ToHexString(
+        System.Security.Cryptography.HMACSHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("hmac-secret-value"),
+            System.Text.Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    Check(seenHmac.Headers["X-Second-Shift-Signature"] == expectedSig, "v2 hmac signature exact match");
+
+    byte[]? capturedMsg = null;
+    using var edClient = new SecondShiftClient(sigOrigin, SecondShiftAuth.Ed25519("agent-ed-net", msg => {
+        capturedMsg = msg;
+        return Enumerable.Repeat((byte)0xab, 64).ToArray();
+    }));
+    Check(await edClient.ScreenAsync("lookup", "Read", Risk.Low), "v2 ed25519 screen allowed");
+    Check(signedHeaders.TryDequeue(out var seenEd), "v2 ed25519 request recorded");
+    Check(seenEd.Headers["X-Second-Shift-Request-Signature"] == string.Concat(Enumerable.Repeat("ab", 64)), "v2 ed25519 hex signature");
+    Check(capturedMsg is not null && System.Text.Encoding.ASCII.GetString(capturedMsg).Contains("\"ed25519\""), "v2 ed25519 canonical payload");
+
+    bigMode = true;
+    Check(!await hmacClient.ScreenAsync("lookup", "Read", Risk.Low), "oversized >1MiB response fails closed");
+    bigMode = false;
+
+    // Verify special ASCII characters (&, +, ') are NOT escaped as \u0026/\u002B in v2 canonical JSON
+    byte[]? capturedSpecialMsg = null;
+    using var plusClient = new SecondShiftClient(sigOrigin, SecondShiftAuth.Ed25519("agent+1&v2", msg => {
+        capturedSpecialMsg = msg;
+        return Enumerable.Repeat((byte)0xcd, 64).ToArray();
+    }));
+    Check(await plusClient.ScreenAsync("lookup", "Read&Check+1", Risk.Low), "v2 special chars screen allowed");
+    Check(signedHeaders.TryDequeue(out _), "v2 special chars request recorded");
+    var specialStr = System.Text.Encoding.ASCII.GetString(capturedSpecialMsg!);
+    Check(specialStr.Contains("\"agent+1&v2\"") && !specialStr.Contains("\\u002b") && !specialStr.Contains("\\u0026"),
+        "v2 canonical JSON preserves literal + and &");
+
+    using var cts = new CancellationTokenSource();
+    cts.Cancel();
+    var cancelled = false;
+    try { await hmacClient.ScreenAsync("lookup", "Read", Risk.Low, cancellation: cts.Token); }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled, "caller cancellation propagates");
+    await sigServer.StopAsync();
+}
+
 await server.StopAsync();
 Check(!await Screen() && !await client.HeartbeatAsync(42), "unreachable service fails closed");
 await StartMustFailClosed(run);

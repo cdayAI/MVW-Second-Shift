@@ -95,6 +95,7 @@ class AgentServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     server: AgentServer
     protocol_version = "HTTP/1.1"
+    timeout = 30.0
 
     def log_message(self, format: str, *args: Any) -> None:  # never log bodies or headers
         log.info("%s %s", self.command, self.path.split("?")[0])
@@ -130,6 +131,9 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(411, {"error": "A Content-Length header is required."})
             return
+        if length < 0:
+            self._send(400, {"error": "Content-Length cannot be negative."})
+            return
         if length > MAX_BODY_BYTES:
             self._send(413, {"error": f"The request is larger than {MAX_BODY_BYTES} bytes."})
             return
@@ -144,14 +148,17 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.server.acquire():
             self._send(429, {"error": "The agent is busy with other runs. Try again shortly."}, {"Retry-After": "5"})
             return
+        output_dir = self.server.output_root / uuid.uuid4().hex
         try:
-            output_dir = self.server.output_root / uuid.uuid4().hex
             result = self.server.runner(prompt, output_dir)
             self._send(200, result_body(result))
         except Exception:
             log.exception("invocation failed")
             self._send(500, {"error": "The run could not be completed."})
         finally:
+            import shutil
+
+            shutil.rmtree(output_dir, ignore_errors=True)
             self.server.release()
 
 

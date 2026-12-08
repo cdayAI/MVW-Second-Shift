@@ -352,8 +352,15 @@ class SkillRuns:
             if run.gov.stop_reason:
                 from .governance import kind_from_reason
                 return refusal(kind_from_reason(run.gov.stop_reason), run.gov.stop_reason)
-            if run.tool_calls + run.in_flight > self.definition.limits.max_tool_calls:
-                run.refused += 1
+            if self._clock() - run.started > self.definition.limits.max_seconds:
+                with self._lock:
+                    run.refused += 1
+                return refusal("limit", "This run exceeded its time limit.")
+            with self._lock:
+                over_calls = run.tool_calls + run.in_flight > self.definition.limits.max_tool_calls
+                if over_calls:
+                    run.refused += 1
+            if over_calls:
                 return refusal("limit", f"This agent may make {self.definition.limits.max_tool_calls} tool calls in one run, "
                                         f"and has made them. The run ends after {self.idle_seconds:g} seconds without a call.")
             try:
@@ -362,8 +369,9 @@ class SkillRuns:
                 detail = f"Run {name}."
             decision = run.gov.screen(name, bound.risk, detail)
             if not decision.allowed:
-                run.refused += 1
-                run.steps.append(f"Refused {name} ({decision.kind}).")
+                with self._lock:
+                    run.refused += 1
+                    run.steps.append(f"Refused {name} ({decision.kind}).")
                 return refusal(decision.kind or "denied", decision.reason)
             return self._run_skill(run, bound, name, args)
         finally:
@@ -434,6 +442,7 @@ class SkillsServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     server: SkillsServer
     protocol_version = "HTTP/1.1"
+    timeout = 30.0
 
     def log_message(self, format: str, *args: Any) -> None:  # never log bodies or headers
         log.info("%s %s", self.command, self.path.split("?")[0])
@@ -477,6 +486,9 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             self._send(Reply(411, {"error": "A Content-Length header is required."}))
+            return
+        if length < 0:
+            self._send(Reply(400, {"error": "Content-Length cannot be negative."}))
             return
         if length > MAX_BODY_BYTES:
             self._send(Reply(413, {"error": f"The request is larger than {MAX_BODY_BYTES} bytes."}))

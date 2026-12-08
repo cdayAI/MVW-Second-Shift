@@ -222,7 +222,8 @@ def _read_private(path: Path) -> str:
             raise RecorderError(f"The settings file {path} could not be checked.") from exc
         if not private:
             raise RecorderError(refusal)
-        return path.read_text(encoding="utf-8")
+        with path.open("r", encoding="utf-8") as handle:
+            return handle.read(65_536)
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
@@ -451,11 +452,31 @@ class Recorder:
         self._buffer.clear()
         self._pending = None
 
+    _MAX_RESPONSE_BYTES = 65_536
+
     def _request(self, method: str, path: str, body: dict | None = None) -> httpx.Response | None:
         """One call. ``None`` means the server could not be reached; the reason
         is logged by kind only, because an error text may quote the request."""
         try:
-            return self._client.request(method, self._server + path, headers=self._headers, json=body)
+            with self._client.stream(method, self._server + path, headers=self._headers, json=body) as response:
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > self._MAX_RESPONSE_BYTES:
+                        log.warning("The server sent a response larger than %d bytes; ignoring it.", self._MAX_RESPONSE_BYTES)
+                        return None
+                    chunks.append(chunk)
+                filtered_headers = [
+                    (k, v) for k, v in response.headers.multi_items()
+                    if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+                ]
+                return httpx.Response(
+                    status_code=response.status_code,
+                    headers=filtered_headers,
+                    content=b"".join(chunks),
+                    request=response.request,
+                )
         except httpx.HTTPError as exc:
             log.warning("The server could not be reached (%s).", type(exc).__name__)
             return None
@@ -598,10 +619,17 @@ class Recorder:
         return "The key is accepted. Recording is on."
 
     def finish(self) -> None:
-        """Hand over what is still waiting, once, then forget everything."""
+        """Hand over what is still waiting (up to 4 batches), then forget everything."""
         try:
-            if self._session is not None and self.exit_code is None:
+            for _ in range(4):
+                if self._session is None or self.exit_code is not None:
+                    break
+                if self._pending is None and not self._buffer:
+                    break
+                before = self._refusals
                 self._hand_over(final=True)
+                if self._refusals > before:
+                    break
         except _Finished:
             pass
         self._forget()
@@ -621,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Second Shift recorder: notices which allowed work apps are in front.")
     parser.add_argument("--config", default=DEFAULT_SETTINGS_FILE, help="the settings file (default: %(default)s)")
     parser.add_argument("--check", action="store_true", help="check the settings file and the key, record nothing, then stop")
+    parser.add_argument("--trust-env", action="store_true", default=False,
+                        help="honour HTTP_PROXY/HTTPS_PROXY and SSL_CERT_FILE environment variables (off by default)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stderr)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # its request lines are not needed
@@ -635,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
     stopping: list[int] = []
     for name in ("SIGINT", "SIGTERM"):
         signal.signal(getattr(signal, name), lambda number, _frame: stopping.append(number))
-    with httpx.Client(follow_redirects=False, timeout=REQUEST_TIMEOUT_SECONDS) as client:
+    with httpx.Client(follow_redirects=False, timeout=REQUEST_TIMEOUT_SECONDS, trust_env=args.trust_env) as client:
         recorder = Recorder(server, key, client=client, account=account)
         if args.check:
             log.info("%s", recorder.check())

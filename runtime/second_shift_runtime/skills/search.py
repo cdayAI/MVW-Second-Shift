@@ -141,7 +141,7 @@ class WebSearch(Skill):
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             raise SkillError("The query must be non-empty text.")
-        env = context.env if context.env else os.environ
+        env = os.environ if context.env is None else context.env
         key = env.get(self.settings["api_key_env"], "")
         if not key:
             raise SkillError(f"Search is not set up: the environment variable {self.settings['api_key_env']} is empty.")

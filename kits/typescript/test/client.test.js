@@ -156,3 +156,63 @@ test("retries only a marked gateway capacity refusal", async t => {
   assert.equal(await client.screen("lookup", "", "low"), false);
   assert.equal(requests.length, 3);
 });
+
+test("signs v2 HMAC-SHA256 and Ed25519 requests matching Second Shift canonical format", async t => {
+  const { createHash, createHmac, generateKeyPairSync, verify } = await import("node:crypto");
+  const seen = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    seen.push({ method: request.method, url: request.url, headers: request.headers, body });
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ allowed: true }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  const hmacClient = new SecondShiftClient(origin, { type: "hmac", agentId: "agent-hmac", secret: "top-secret-key" });
+  assert.equal(await hmacClient.screen("lookup", "Read", "low"), true);
+  const h = seen[0];
+  assert.equal(h.headers["x-second-shift-agent-id"], "agent-hmac");
+  assert.equal(h.headers["x-second-shift-signature-version"], "2");
+  const hBodyHash = createHash("sha256").update(h.body).digest("hex");
+  const hMsg = JSON.stringify([
+    "second-shift-external-request-v2", "hmac", "agent-hmac",
+    h.headers["x-second-shift-timestamp"], h.headers["x-second-shift-nonce"],
+    "POST", "/api/v1/external/screen", "", origin, hBodyHash,
+  ]);
+  const expectedHmac = "sha256=" + createHmac("sha256", "top-secret-key").update(hMsg).digest("hex");
+  assert.equal(h.headers["x-second-shift-signature"], expectedHmac);
+
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const edClient = new SecondShiftClient(origin, { type: "ed25519", agentId: "agent-ed", privateKey: pair.privateKey });
+  assert.equal(await edClient.screen("lookup", "Read", "low"), true);
+  const e = seen[1];
+  assert.equal(e.headers["x-second-shift-agent-id"], "agent-ed");
+  assert.equal(e.headers["x-second-shift-signature-version"], "2");
+  const eBodyHash = createHash("sha256").update(e.body).digest("hex");
+  const eMsg = JSON.stringify([
+    "second-shift-external-request-v2", "ed25519", "agent-ed",
+    e.headers["x-second-shift-timestamp"], e.headers["x-second-shift-nonce"],
+    "POST", "/api/v1/external/screen", "", origin, eBodyHash,
+  ]);
+  const sigBytes = Buffer.from(e.headers["x-second-shift-request-signature"], "hex");
+  assert.equal(sigBytes.length, 64);
+  const ok = await crypto.subtle.verify("Ed25519", pair.publicKey, sigBytes, new TextEncoder().encode(eMsg));
+  assert.equal(ok, true);
+  void generateKeyPairSync;
+  void verify;
+});
+
+test("rejects responses larger than 1 MiB and strips unknown properties in finishRun", async t => {
+  const oversized = JSON.stringify({ allowed: true, padding: "x".repeat(1024 * 1024 + 64) });
+  const [client, requests] = await mock(t, [200, oversized], [200, { ok: true, goal_id: 42 }]);
+  assert.equal(await client.screen("lookup", "Read", "low"), false);
+  assert.equal(await client.finishRun(42, { ...result, leakedSecret: "nope" }), 42);
+  assert.equal("leakedSecret" in requests[1][3], false);
+  assert.throws(() => new SecondShiftClient("not a url https://user:secret@host", key), {
+    message: "A Second Shift origin and credential are required.",
+  });
+});
+

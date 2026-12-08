@@ -55,8 +55,11 @@ def _result(info: FileInfo, what: str) -> SkillResult:
 
 
 def _xml_safe(text: str) -> str:
-    """Control characters are not allowed in Office XML; drop them (tab and new lines stay)."""
-    return "".join(ch for ch in text if ch in "\t\n\r" or ord(ch) >= 32)
+    """Control characters, surrogates, and XML non-characters are not allowed in Office XML."""
+    return "".join(
+        ch for ch in text
+        if ch in "\t\n\r" or (32 <= ord(ch) < 0xD800 and ord(ch) != 0x7F) or (0xE000 <= ord(ch) <= 0xFFFD) or ord(ch) >= 0x10000
+    )
 
 
 class CreateWordDocument(Skill):
@@ -244,7 +247,8 @@ class CreateSpreadsheet(Skill):
             where = f"sheets[{i}]"
             if not isinstance(sheet, dict):
                 raise SkillError(f"{where} must be an object.")
-            name = "".join(ch for ch in _str(sheet.get("name"), f"{where}.name", maximum=100) if ch not in "[]:*?/\\")[:31].strip("'")
+            raw_name = _xml_safe(_str(sheet.get("name"), f"{where}.name", maximum=100))
+            name = "".join(ch for ch in raw_name if ch not in "[]:*?/\\")[:31].strip("'")
             if not name:
                 raise SkillError(f"{where}.name has no usable characters.")
             rows = []

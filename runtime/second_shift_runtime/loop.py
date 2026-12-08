@@ -105,6 +105,8 @@ def run_agent(
 
     gov.start_beating()
     steps: list[str] = []
+    client: ModelClient | None = None
+    owned_client = model is None
     try:
         context = SkillContext(output_dir=Path(output_dir), env=env, transport=skill_transport, resolver=resolver)
         client = model or build_model(definition.model, env, transport=model_transport, sleep=sleep)
@@ -117,6 +119,9 @@ def run_agent(
     except Exception as exc:  # the run must still finish its report
         log.exception("unexpected error in run")
         result.reason = f"The run stopped because of an unexpected error ({type(exc).__name__})."
+    finally:
+        if owned_client and client is not None:
+            client.close()
     result.seconds = clock() - began
     result.cost_dollars = estimate_cost(definition, result.input_tokens, result.output_tokens)
     _report(definition, gov, result, steps)

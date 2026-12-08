@@ -211,11 +211,15 @@ class FetchWebPage(Skill):
         default_port = ALLOWED_PORTS[parts.scheme]
         last: Exception | None = None
         for address in addresses:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SkillError("The page took too long to answer.")
             target = httpx.URL(parts.geturl()).copy_with(host=address, port=None if parts.port in (None, default_port) else parts.port)
+            per_hop = max(0.5, remaining)
             request = client.build_request(
                 "GET", target,
                 headers={"Host": host, "Accept": "text/html, text/plain;q=0.9", "User-Agent": "second-shift-runtime/0.1"},
-                extensions={"sni_hostname": host},
+                extensions={"sni_hostname": host, "timeout": {"connect": per_hop, "read": per_hop, "write": per_hop, "pool": per_hop}},
             )
             try:
                 response = client.send(request, stream=True)

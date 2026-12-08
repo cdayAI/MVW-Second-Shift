@@ -19,6 +19,7 @@ A key and a prompt are never logged and never put in an error message.
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -81,6 +82,9 @@ class ModelClient:
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec], *, timeout: float | None = None) -> ModelReply:
         raise NotImplementedError
 
+    def close(self) -> None:
+        pass
+
 
 def _endpoint(value: str, name: str) -> str:
     parts = urlsplit(value.strip())
@@ -100,6 +104,9 @@ class _HttpModel(ModelClient):
         self._settings = settings
         self._client = httpx.Client(transport=transport, timeout=DEFAULT_TIMEOUT, follow_redirects=False, trust_env=False)
         self._sleep = sleep
+
+    def close(self) -> None:
+        self._client.close()
 
     def _post(self, path: str, headers: dict[str, str], body: dict[str, Any], timeout: float | None) -> dict[str, Any]:
         url = self._base + path
@@ -137,17 +144,18 @@ class _HttpModel(ModelClient):
 
     @staticmethod
     def _read(response: httpx.Response) -> bytes:
-        body = b""
+        body = bytearray()
         for chunk in response.iter_bytes():
-            body += chunk
-            if len(body) > MAX_RESPONSE_BYTES:
+            if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
                 raise ModelError("The model's answer was larger than the allowed size.")
-        return body
+            body.extend(chunk)
+        return bytes(body)
 
 
 def _retry_after(value: str | None, default: float) -> float:
     try:
-        return max(0.0, float(value)) if value else default
+        parsed = float(value) if value else default
+        return max(0.0, parsed) if math.isfinite(parsed) else default
     except ValueError:
         return default
 
